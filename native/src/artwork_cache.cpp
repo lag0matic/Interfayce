@@ -7,8 +7,11 @@
 namespace interfayce {
 ArtworkCache::ArtworkCache(std::filesystem::path path) : path_(std::move(path)) {}
 
-bool ArtworkCache::Update(std::string_view bytes) {
-    if (initialized_ && bytes == bytes_) return false;
+bool ArtworkCache::Update(std::string_view bytes, std::string_view revision) {
+    if (initialized_ && bytes == bytes_) {
+        revision_ = revision;
+        return false;
+    }
     std::error_code error;
     if (bytes.empty()) {
         std::filesystem::remove(path_, error);
@@ -32,6 +35,7 @@ bool ArtworkCache::Update(std::string_view bytes) {
         }
     }
     bytes_ = bytes;
+    revision_ = revision;
     initialized_ = true;
     return true;
 }

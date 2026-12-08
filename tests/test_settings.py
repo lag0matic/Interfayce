@@ -49,6 +49,19 @@ class SettingsTests(unittest.TestCase):
             path.write_text("not json", encoding="utf-8")
             self.assertEqual(load_settings(), AppSettings())
 
+    def test_bad_field_does_not_erase_other_preferences(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            with patch.dict(os.environ, INTERFAYCE_SETTINGS_PATH=str(path)):
+                path.write_text('{"music_provider":"youtube","tts_volume":"bad"}')
+                toggle_tts_mute()
+                self.assertEqual(load_settings().music_provider, "youtube")
+                self.assertEqual(load_settings().tts_volume, AppSettings().tts_volume)
+                path.write_bytes(b"invalid bytes: "+bytes([255]))
+                damaged = path.read_bytes()
+                toggle_tts_mute()
+                self.assertEqual(next(path.parent.glob("*.damaged")).read_bytes(), damaged)
+
     def test_runtime_controls_round_trip_and_wire_format(self) -> None:
         with TemporaryDirectory() as directory, patch.dict(os.environ, {
             "INTERFAYCE_SETTINGS_PATH": str(Path(directory) / "settings.json")

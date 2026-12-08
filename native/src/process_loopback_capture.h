@@ -19,8 +19,7 @@ struct ProcessLoopbackStats {
     float peak{};
 };
 
-using ProcessLoopbackPcmSink = std::function<bool(
-    const std::int16_t* stereoSamples, std::uint32_t frames, std::wstring& error)>;
+class AudioEndpointRenderer;
 using ProcessLoopbackStopPredicate = std::function<bool()>;
 
 std::optional<std::uint32_t> FindProcessTreeRoot(const wchar_t* executableName);
@@ -29,7 +28,7 @@ std::optional<ProcessLoopbackStats> CaptureProcessLoopback(
     std::uint32_t processId,
     std::chrono::milliseconds duration,
     std::wstring& error,
-    const ProcessLoopbackPcmSink& sink = {},
+    AudioEndpointRenderer* output = nullptr, double gain = 1.0,
     const ProcessLoopbackStopPredicate& shouldStop = {});
 
 } // namespace interfayce

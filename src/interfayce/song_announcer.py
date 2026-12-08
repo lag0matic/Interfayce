@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import threading
 from time import monotonic
 from typing import Callable
@@ -34,10 +35,10 @@ class SongAnnouncement:
         """Return the desired message, shortened cleanly to VRChat's limit."""
         artist = _clean(self.artist)
         title = _clean(self.title)
-        if not artist or not title:
-            raise ValueError("Both artist and title are required.")
+        if not title:
+            raise ValueError("A title is required.")
 
-        prefix = f"{MUSIC_NOTE} {artist} — "
+        prefix = f"{MUSIC_NOTE} {artist} — " if artist else f"{MUSIC_NOTE} "
         available_title_length = MAX_CHATBOX_CHARACTERS - len(prefix)
         if available_title_length <= 0:
             return f"{MUSIC_NOTE} {artist}"[:MAX_CHATBOX_CHARACTERS].rstrip()
@@ -137,10 +138,13 @@ class ResidentSongAnnouncer:
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            track = self._read_track()
-            announcement = self._watcher.observe(track)
-            if announcement is not None:
-                self._send_message(announcement.chatbox_text())
-                if self._clear_seconds is not None:
-                    self._schedule_clear()
+            try:
+                track = self._read_track()
+                announcement = self._watcher.observe(track)
+                if announcement is not None:
+                    self._send_message(announcement.chatbox_text())
+                    if self._clear_seconds is not None:
+                        self._schedule_clear()
+            except Exception:
+                logging.getLogger("interfayce.voice").exception("Song announcement update failed")
             self._stop.wait(self._poll_seconds)

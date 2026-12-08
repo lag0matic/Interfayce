@@ -20,10 +20,12 @@ int main() {
         Check(!std::filesystem::exists(path));
         Check(cache.Update("old album"));
         const auto timestamp = std::filesystem::last_write_time(path);
-        Check(!cache.Update("old album"));
+        Check(!cache.Update("old album", "rev1"));
+        Check(cache.Revision() == "rev1");
         Check(std::filesystem::last_write_time(path) == timestamp);
         Check(cache.Update("late thumbnail"));
         Check(Read(path) == "late thumbnail");
+        Check(cache.Revision().empty());
         Check(cache.Update({}));
         Check(!std::filesystem::exists(path));
         Check(cache.Update("recovered thumbnail"));

@@ -29,7 +29,7 @@ def _read_version() -> str:
                 return value
         except OSError:
             continue
-    return "1.2.45"
+    return "1.2.54"
 
 
 APP_VERSION = _read_version()

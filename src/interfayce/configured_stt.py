@@ -13,6 +13,7 @@ class ConfiguredTranscriber:
         self._key = None
         self._provider = local
         self._lock = threading.Lock()
+        self._decode_lock = threading.Lock()
         self._operation = threading.local()
 
     def current_provider(self):
@@ -42,6 +43,7 @@ class ConfiguredTranscriber:
     def transcribe(self, audio):
         provider = getattr(self._operation, 'provider', None) or self.current_provider()
         try:
-            return provider.transcribe(audio)
+            with self._decode_lock:
+                return provider.transcribe(audio)
         finally:
             self._operation.provider = None

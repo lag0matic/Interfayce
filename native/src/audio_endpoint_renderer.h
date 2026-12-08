@@ -1,4 +1,6 @@
 #pragma once
+#include <Windows.h>
+#include "broadcast_buffer.h"
 
 #include <cstdint>
 #include <memory>
@@ -22,13 +24,15 @@ public:
     AudioEndpointRenderer& operator=(const AudioEndpointRenderer&) = delete;
 
     bool Start(const wchar_t* requiredName, std::wstring& error);
-    bool Write(const std::int16_t* stereoSamples, std::uint32_t frames,
-               std::wstring& error);
+    HANDLE ReadyEvent() const;
+    bool Pump(std::wstring& error);
+    void Enqueue(const std::int16_t* samples, std::uint32_t frames, double multiplier);
     void Stop();
 
 private:
     struct State;
     std::unique_ptr<State> state_;
+    BroadcastBuffer buffer_;
 };
 
 } // namespace interfayce

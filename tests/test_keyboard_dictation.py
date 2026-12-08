@@ -10,7 +10,7 @@ class Transcriber:
 
 def wait_finished(service, token):
     deadline = time.monotonic() + 2
-    while service.command_lock.locked() and time.monotonic() < deadline:
+    while (service.command_lock.locked() or service.status(token).split('\t')[0] in ('PROCESSING', 'LISTENING')) and time.monotonic() < deadline:
         time.sleep(.002)
     assert not service.command_lock.locked()
     return service.status(token)
@@ -44,6 +44,7 @@ def test_cancel_discards_late_result():
     service = KeyboardDictation(Slow(), threading.Lock(), capture=lambda *a, **k: Audio())
     token = service.start()
     assert entered.wait(1)
+    assert not service.command_lock.locked()
     service.control(token, cancel=True)
     release.set()
     assert wait_finished(service, token) == 'CANCELLED\t'
@@ -111,6 +112,7 @@ def test_cancel_during_stream_final_never_starts_fallback():
     service = KeyboardDictation(backend, threading.Lock(), capture=lambda *a, **k: Audio())
     token = service.start()
     assert entered.wait(1)
+    assert not service.command_lock.locked()
     service.control(token, cancel=True)
     assert wait_finished(service, token) == 'CANCELLED\t'
     assert closed.is_set()

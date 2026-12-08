@@ -162,10 +162,14 @@ def test_release_waits_for_rollover_and_clear_can_cancel_it():
         comms.start()
         assert first.wait(1)
         assert osc.messages[0].startswith("word0 ")
-        assert comms._thread.is_alive()
+        comms._thread.join(1)
+        assert not comms._thread.is_alive()
+        assert not comms._command_lock.locked()
+        timer = comms._rollover_timer
+        assert timer is not None
         if clear:
             comms.clear()
-        comms._thread.join(8)
+        timer.join(8)
         assert not comms._thread.is_alive()
         if clear:
             assert osc.messages[-1] == "<clear>"

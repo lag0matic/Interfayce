@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from functools import lru_cache
+from hashlib import sha256
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import logging
@@ -20,7 +22,7 @@ from .assistant import AssistantSnapshot, AssistantState
 from .assistant_harness import AssistantHarness, tts_text
 from .assistant_session import AssistantSession
 from .battery_alerts import BatteryAlertMonitor
-from .kokoro import speak_in_background, synthesize
+from .kokoro import speak_in_background, synthesize, strip_delivery_tags
 from .local_service import get_or_create_token, request_is_authorized
 from .llm_client import LlmError, OpenAiCompatibleClient
 from .music_choices import MusicChoices
@@ -110,6 +112,11 @@ def capture_microphone_with_cues():
         capture_microphone_once, ambient_seconds=0.0, cue=play_capture_cue)
 
 
+@lru_cache(maxsize=1)
+def artwork_revision(art: bytes) -> str:
+    return sha256(art).hexdigest()
+
+
 class VoiceRuntime:
     def __init__(self) -> None:
         local_transcriber = ParakeetTranscriber()
@@ -127,11 +134,15 @@ class VoiceRuntime:
         self.health.assistant_health = lambda: (self.assistant_session.codex.health()
             if self.assistant_session.backend == "codex" else None)
         self._assistant_speech_cancel = threading.Event()
+        self._assistant_turn = threading.Lock()
         self._answer_capture_lock = threading.Lock()
+        self._music_turn = threading.Lock()
         self.music_conversations = {name: MusicConversationMemory(max_turns=5, max_age_seconds=300)
                                     for name in ("spotify", "youtube")}
         self.music_choices = MusicChoices()
         self.music_capture = MusicVoiceCapture(self.music_command)
+        self.assistant_capture = MusicVoiceCapture(
+            self.assistant_command, label="Assistant", result_timeout=660)
         self.keyboard_dictation = KeyboardDictation(
             self.transcriber, self.command_lock, cue=play_capture_cue)
         self.chatbox = ChatboxCoordinator(
@@ -186,14 +197,14 @@ class VoiceRuntime:
         with self._assistant_lock:
             snapshot = {"version": 1, "backend": self.assistant_session.backend,
                         "status": self._assistant_status, "transcript": self._assistant_transcript,
-                        "response": self._assistant_response, "active": self.command_lock.locked(),
+                        "response": self._assistant_response, "active": self._assistant_turn.locked(),
                         "pending": None}
         if self.assistant_session.backend == "codex":
             snapshot["pending"] = self.assistant_session.codex.snapshot()["pending"]
         return json.dumps(snapshot)
 
     def select_assistant(self) -> str:
-        if not self.command_lock.acquire(blocking=False):
+        if not self._assistant_turn.acquire(blocking=False):
             return self.assistant_snapshot()
         try:
             self._assistant_speech_cancel.set()
@@ -201,16 +212,32 @@ class VoiceRuntime:
             self._set_assistant_status("READY", transcript="", response="")
             return self.assistant_snapshot()
         finally:
-            self.command_lock.release()
+            self._assistant_turn.release()
 
-    def dictate_assistant_answer(self, token):
+    def start_assistant_answer(self, token):
         if not self._answer_capture_lock.acquire(blocking=False):
-            return
+            return False
+        if not self.command_lock.acquire(blocking=False):
+            self._answer_capture_lock.release()
+            return False
         try:
-            card = self.assistant_session.codex.snapshot()['pending']
-            if not card or card['token'] != token or not card.get('canDictate'):
-                return
-            audio = capture_microphone_with_cues()
+            threading.Thread(target=self._dictate_assistant_answer, args=(token,),
+                             daemon=True, name="InterfayceAnswerCapture").start()
+        except Exception:
+            self.command_lock.release()
+            self._answer_capture_lock.release()
+            raise
+        return True
+
+    def _dictate_assistant_answer(self, token):
+        try:
+            try:
+                card = self.assistant_session.codex.snapshot()['pending']
+                if not card or card['token'] != token or not card.get('canDictate'):
+                    return
+                audio = capture_microphone_with_cues()
+            finally:
+                self.command_lock.release()
             answer = self.transcriber.transcribe(audio).strip()
             if answer:
                 self.assistant_session.codex.dictate_answer(token, answer)
@@ -221,10 +248,10 @@ class VoiceRuntime:
 
     def _codex_update(self):
         snapshot = self.assistant_session.codex.snapshot()
-        self._set_assistant_status(snapshot["status"], response=snapshot["response"])
+        self._set_assistant_status(snapshot["status"], response=strip_delivery_tags(snapshot["response"]))
 
     def restore_assistant(self):
-        if self.assistant_session.backend != 'codex' or not self.command_lock.acquire(blocking=False):
+        if self.assistant_session.backend != 'codex' or not self._assistant_turn.acquire(blocking=False):
             return
         try:
             self.assistant_session.codex.restore()
@@ -232,22 +259,33 @@ class VoiceRuntime:
         except Exception as error:
             self._set_assistant_status('ERROR', response=str(error))
         finally:
-            self.command_lock.release()
+            self._assistant_turn.release()
 
-    def assistant_command(self) -> str:
-        if not self.command_lock.acquire(blocking=False):
-            self._set_assistant_status("BUSY", response="Voice capture is already active.")
+    def assistant_command(self, *, stop_event=None, expected_generation=None) -> str:
+        if not self._assistant_turn.acquire(blocking=False):
             return self.assistant_status()
         try:
             session = self.assistant_session
             generation = session.generation
+            if expected_generation is not None and generation != expected_generation:
+                self._set_assistant_status("CANCELLED")
+                return self.assistant_status()
             self._assistant_speech_cancel.set()
             speech_cancel = threading.Event()
             self._assistant_speech_cancel = speech_cancel
             self._set_assistant_status("LISTENING", transcript="", response="")
             try:
                 LOGGER.info("Assistant microphone capture started")
-                audio = capture_microphone_with_cues()
+                if not self.command_lock.acquire(blocking=False):
+                    self._set_assistant_status("BUSY", response="Voice capture is already active.")
+                    return self.assistant_status()
+                try:
+                    audio = self._capture_command_audio(stop_event)
+                finally:
+                    self.command_lock.release()
+                if session.generation != generation:
+                    self._set_assistant_status("CANCELLED")
+                    return self.assistant_status()
                 transcript = self.transcriber.transcribe(audio)
             except Exception as error:
                 LOGGER.exception("Assistant capture or transcription failed")
@@ -256,6 +294,9 @@ class VoiceRuntime:
             transcript = _safe_field(transcript)
             if session.generation != generation:
                 self._set_assistant_status("CANCELLED")
+                return self.assistant_status()
+            if not transcript:
+                self._set_assistant_status("READY", transcript="", response="I didn't catch anything.")
                 return self.assistant_status()
             self._set_assistant_status("THINKING", transcript=transcript, response="")
             if session.backend == "codex":
@@ -273,20 +314,17 @@ class VoiceRuntime:
                 speak_in_background(spoken, cancel=speech_cancel)
             self._set_assistant_status(
                 "ANSWER" if result.succeeded else "ERROR",
-                response=result.answer,
+                response=strip_delivery_tags(result.answer),
             )
             LOGGER.info("Assistant command completed: succeeded=%s transcript_chars=%s "
                         "response_chars=%s tools=%s", result.succeeded, len(transcript),
                         len(result.answer), ",".join(result.tools_used) or "none")
             return self.assistant_status()
         finally:
-            # A cancelled turn may still have a bounded dictation capture winding
-            # down. Keep the shared microphone slot until that capture finishes.
-            with self._answer_capture_lock:
-                self.command_lock.release()
+            self._assistant_turn.release()
 
     def clear_assistant(self) -> str:
-        if not self.command_lock.acquire(blocking=False):
+        if not self._assistant_turn.acquire(blocking=False):
             return self.assistant_status()
         try:
             self._assistant_speech_cancel.set()
@@ -294,13 +332,14 @@ class VoiceRuntime:
             self._set_assistant_status("READY", transcript="", response="")
             return self.assistant_status()
         finally:
-            self.command_lock.release()
+            self._assistant_turn.release()
 
     def cancel_assistant(self) -> str:
         self._set_assistant_status("STOPPING")
         self._assistant_speech_cancel.set()
         self.assistant_session.cancel()
-        if not self.command_lock.locked():
+        self.assistant_capture.stop_current()
+        if not self._assistant_turn.locked():
             self._set_assistant_status("CANCELLED")
         return self.assistant_status()
 
@@ -338,23 +377,37 @@ class VoiceRuntime:
                 LOGGER.exception("Configured STT warm-up failed")
             try:
                 LOGGER.info("Warming configured TTS")
-                synthesize("Ready.")
-                LOGGER.info("Configured TTS ready")
+                if load_settings().tts_provider == "ming":
+                    # The status worker owns Ming readiness checks. Unlike
+                    # Kokoro, Ming warms itself before accepting traffic.
+                    LOGGER.info("Ming readiness is checked by the status worker")
+                else:
+                    synthesize("Ready.")
+                    LOGGER.info("Configured TTS ready")
             except Exception:
                 LOGGER.exception("Configured TTS warm-up failed")
         finally:
             self._warm_lock.release()
 
+    @staticmethod
+    def _capture_command_audio(stop_event, *, end_async=False):
+        if stop_event is None:
+            return capture_microphone_with_cues()
+        return capture_with_cues(capture_microphone_until, stop_event, max_seconds=30.0,
+                                 cue=play_capture_cue, end_async=end_async)
+
     def music_command(self, *, stop_event=None) -> str:
-        if not self.command_lock.acquire(blocking=False):
-            return "BUSY\t\tVoice capture is already active."
+        if not self._music_turn.acquire(blocking=False):
+            return "BUSY\t\tA music request is already active."
         try:
             try:
                 LOGGER.info("Music microphone capture started")
-                audio = (capture_microphone_with_cues() if stop_event is None else
-                         capture_with_cues(capture_microphone_until, stop_event,
-                                           max_seconds=30.0, cue=play_capture_cue,
-                                           end_async=True))
+                if not self.command_lock.acquire(blocking=False):
+                    return "BUSY\t\tVoice capture is already active."
+                try:
+                    audio = self._capture_command_audio(stop_event, end_async=True)
+                finally:
+                    self.command_lock.release()
                 LOGGER.info("Music microphone capture completed: rate=%s width=%s bytes=%s",
                     getattr(audio, "sample_rate", "?"), getattr(audio, "sample_width", "?"),
                     len(getattr(audio, "frame_data", b"")))
@@ -395,26 +448,32 @@ class VoiceRuntime:
             # not need to stop and read the wrist to learn that nothing happened.
             speak_in_background(result.message)
             state = "OK" if result.succeeded else "NO_MATCH"
-            return f"{state}\t{_safe_field(transcript)}\t{_safe_field(result.message)}"
+            return f"{state}\t{_safe_field(transcript)}\t{_safe_field(strip_delivery_tags(result.message))}"
         finally:
-            self.command_lock.release()
+            self._music_turn.release()
 
     def select_music_provider(self, provider):
         # Do not redirect a voice request halfway through its search/play action.
-        if not self.command_lock.acquire(blocking=False):
+        if not self._music_turn.acquire(blocking=False):
             return None
         try:
             return set_music_provider(provider)
         finally:
-            self.command_lock.release()
+            self._music_turn.release()
 
-    def music_snapshot(self) -> bytes:
+    def music_snapshot(self, known_revision: str | None = None) -> bytes:
         try:
             provider, track, playing, art = asyncio.run(self._song_media.current_snapshot())
             header = (f"{provider}\t{'PLAYING' if playing else 'PAUSED'}\t"
                       f"{_safe_field(track.artist) if track else ''}\t"
                       f"{_safe_field(track.title) if track else ''}\n")
-            return header.encode("utf-8") + (art or b"")
+            art = art or b""
+            if known_revision is not None:
+                revision = artwork_revision(art)
+                header = header.rstrip("\n") + "\t" + revision + "\n"
+                if revision == known_revision:
+                    return header.encode("utf-8")
+            return header.encode("utf-8") + art
         except Exception:
             LOGGER.exception("Music snapshot query failed")
             return b""
@@ -518,7 +577,7 @@ def serve_voice(*, port: int = DEFAULT_PORT, warm: bool = False) -> None:
             elif self.path == "/services/status":
                 self._reply(200, runtime.health.wire())
             elif self.path == "/music/snapshot":
-                self._reply_bytes(200, runtime.music_snapshot(), "application/octet-stream")
+                self._reply_bytes(200, runtime.music_snapshot(self.headers.get("X-Interfayce-Art")), "application/octet-stream")
             elif self.path == "/music/current":
                 self._reply(200, runtime.current_music())
             elif self.path == "/music/art":
@@ -570,6 +629,14 @@ def serve_voice(*, port: int = DEFAULT_PORT, warm: bool = False) -> None:
                 self._reply(200, "warming")
             elif self.path == "/listen/assistant":
                 self._reply(200, runtime.assistant_command())
+            elif self.path == "/listen/assistant/start":
+                token = runtime.assistant_capture.start(expected_generation=runtime.assistant_session.generation)
+                self._reply(200 if token else 409, token or "busy")
+            elif self.path.startswith("/listen/assistant/stop/"):
+                stopped = runtime.assistant_capture.stop(self.path.rsplit("/", 1)[-1])
+                self._reply(200 if stopped else 409, "stopped" if stopped else "expired")
+            elif self.path.startswith("/listen/assistant/result/"):
+                self._reply(200, runtime.assistant_capture.result(self.path.rsplit("/", 1)[-1]))
             elif self.path == "/assistant/clear":
                 self._reply(200, runtime.clear_assistant())
             elif self.path == "/assistant/cancel":
@@ -586,8 +653,8 @@ def serve_voice(*, port: int = DEFAULT_PORT, warm: bool = False) -> None:
                     self._reply(200, runtime.assistant_snapshot())
             elif self.path.startswith("/assistant/answer/"):
                 token = self.path.rsplit("/", 1)[-1]
-                threading.Thread(target=runtime.dictate_assistant_answer, args=(token,), daemon=True).start()
-                self._reply(200, "listening")
+                started = runtime.start_assistant_answer(token)
+                self._reply(200 if started else 409, "listening" if started else "microphone busy")
             elif self.path.startswith("/music/provider/"):
                 try:
                     selected = runtime.select_music_provider(self.path.rsplit("/", 1)[-1])

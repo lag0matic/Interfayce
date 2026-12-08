@@ -34,7 +34,8 @@ class ServiceHealth:
             rows = []
             for name in ("TTS", "STT", "LLM", "SPOTIFY"):
                 state, detail, stamp = self._values.get(name, ("unknown", "Checking", 0))
-                if time.monotonic() - stamp > 45:
+                max_age = 150 if name == "TTS" else 45
+                if time.monotonic() - stamp > max_age:
                     state, detail = "unknown", "Waiting for a fresh check"
                 rows.append("\t".join((name, state, detail.replace("\t", " ").replace("\n", " "))))
             return "\n".join(rows)
@@ -45,6 +46,10 @@ class ServiceHealth:
             endpoint = os.environ.get("INTERFAYCE_KOKORO_URL", s.tts_endpoint).strip()
             if s.tts_muted or s.tts_volume <= 0:
                 return "unknown", "Muted"
+            if s.tts_provider == "ming":
+                from .ming_tts import check_ready
+                check_ready(s.ming_endpoint)
+                return "good", "Ming ready"
             if not endpoint:
                 return "unknown", "Not configured"
             base = endpoint.removesuffix("/audio/speech").rstrip("/")
@@ -67,11 +72,26 @@ class ServiceHealth:
             remote = isinstance(provider, RemoteSttTranscriber)
             if remote:
                 try:
-                    check_json(provider.health_endpoint, provider._headers())
-                    return "good", "Remote speech recognition reachable"
+                    report = check_json(provider.health_endpoint, provider._headers())
+                    models = report.get("models")
+                    if not isinstance(models, dict):
+                        return "unknown", "Server reachable; model readiness unavailable"
+                    selected = dict.fromkeys((provider.model, report.get("streaming_model") or provider.model))
+                    cold = []
+                    for name in selected:
+                        model = models.get(name)
+                        if not isinstance(model, dict) or model.get("error"):
+                            break
+                        if not model.get("loaded"):
+                            cold.append(name)
+                    else:
+                        if cold:
+                            return "unknown", f"{', '.join(cold)} not loaded yet"
+                        return "good", "Selected speech models ready"
                 except Exception:
-                    if provider.fallback is None:
-                        return "offline", "Remote unavailable; no local fallback"
+                    pass
+                if provider.fallback is None:
+                    return "offline", "Remote recognition unavailable; no local fallback"
             if not self._local_ready:
                 local = provider.fallback if remote else provider
                 local.warm()
@@ -89,7 +109,13 @@ class ServiceHealth:
             except Exception:
                 state, detail = "offline", "Service unreachable or not ready"
             self.set(name, state, detail)
-            self._stop.wait(15)
+            self._stop.wait(self.poll_interval(name, state))
+
+    @staticmethod
+    def poll_interval(name, state):
+        if name == "TTS":
+            return 60 if state == "offline" else 120
+        return 15
 
     def start(self):
         for name in ("TTS", "STT", "LLM"):

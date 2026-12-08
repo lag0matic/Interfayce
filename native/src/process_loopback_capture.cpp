@@ -1,6 +1,7 @@
 #include "process_loopback_capture.h"
 
 #define NOMINMAX
+#include "audio_endpoint_renderer.h"
 #include <Windows.h>
 #include <TlHelp32.h>
 #include <AudioClient.h>
@@ -113,7 +114,7 @@ std::optional<std::uint32_t> FindProcessTreeRoot(const wchar_t* executableName) 
 
 std::optional<ProcessLoopbackStats> CaptureProcessLoopback(
         std::uint32_t processId, std::chrono::milliseconds duration,
-        std::wstring& error, const ProcessLoopbackPcmSink& sink,
+        std::wstring& error, AudioEndpointRenderer* output, double gain,
         const ProcessLoopbackStopPredicate& shouldStop) {
     if (processId == 0 || duration.count() <= 0) {
         error = L"A process ID and positive capture duration are required.";
@@ -203,22 +204,21 @@ std::optional<ProcessLoopbackStats> CaptureProcessLoopback(
     stats.bitsPerSample = captureFormat.wBitsPerSample;
     const auto deadline = std::chrono::steady_clock::now() + duration;
     bool captureFailed = false;
-    std::vector<std::int16_t> silence;
+    const HANDLE events[]{sampleReady, output ? output->ReadyEvent() : nullptr};
     while (std::chrono::steady_clock::now() < deadline && !captureFailed
            && !(shouldStop && shouldStop())) {
         const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now());
         const DWORD waitMs = static_cast<DWORD>(std::clamp<long long>(remaining.count(), 1, 250));
-        const DWORD wait = WaitForSingleObject(sampleReady, waitMs);
-        if (wait == WAIT_TIMEOUT) continue;
-        if (wait != WAIT_OBJECT_0) {
-            error = L"Waiting for Spotify audio failed.";
+        const DWORD wait = WaitForMultipleObjects(output ? 2 : 1, events, FALSE, waitMs);
+        if (wait == WAIT_FAILED) {
+            error = L"Waiting for application audio failed.";
             captureFailed = true;
             break;
         }
         UINT32 packetFrames = 0;
         result = captureClient->GetNextPacketSize(&packetFrames);
-        while (SUCCEEDED(result) && packetFrames > 0) {
+        for (unsigned packets = 0; SUCCEEDED(result) && packetFrames > 0 && packets < 32; ++packets) {
             BYTE* data = nullptr;
             UINT32 frames = 0;
             DWORD packetFlags = 0;
@@ -229,7 +229,11 @@ std::optional<ProcessLoopbackStats> CaptureProcessLoopback(
             if ((packetFlags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0) {
                 ++stats.discontinuities;
             }
-            if ((packetFlags & AUDCLNT_BUFFERFLAGS_SILENT) == 0 && data != nullptr) {
+            const auto* input = (packetFlags & AUDCLNT_BUFFERFLAGS_SILENT)
+                ? nullptr : reinterpret_cast<const std::int16_t*>(data);
+            if (output) {
+                output->Enqueue(input, frames, gain);
+            } else if (input) {
                 const auto* samples = reinterpret_cast<const std::int16_t*>(data);
                 const std::size_t sampleCount = static_cast<std::size_t>(frames)
                     * captureFormat.nChannels;
@@ -241,11 +245,6 @@ std::optional<ProcessLoopbackStats> CaptureProcessLoopback(
                 stats.peak = std::max(stats.peak,
                     static_cast<float>(packetPeak) / 32768.0F);
                 if (packetPeak > 16) stats.audibleFrames += frames;
-                if (sink && !sink(samples, frames, error)) captureFailed = true;
-            } else if (sink) {
-                silence.assign(static_cast<std::size_t>(frames)
-                    * captureFormat.nChannels, 0);
-                if (!sink(silence.data(), frames, error)) captureFailed = true;
             }
             const HRESULT releaseResult = captureClient->ReleaseBuffer(frames);
             if (FAILED(releaseResult)) {
@@ -253,10 +252,11 @@ std::optional<ProcessLoopbackStats> CaptureProcessLoopback(
                 break;
             }
             result = captureClient->GetNextPacketSize(&packetFrames);
-            if (captureFailed) break;
         }
         if (FAILED(result)) {
-            error = L"Reading Spotify audio failed: " + HResultText(result);
+            error = L"Reading application audio failed: " + HResultText(result);
+            captureFailed = true;
+        } else if (output && !output->Pump(error)) {
             captureFailed = true;
         }
     }

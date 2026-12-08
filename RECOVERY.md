@@ -7,22 +7,21 @@ from source is only necessary when producing a new release.
 
 ## What to preserve before resetting Windows
 
-### Private VR windows (1.2.17)
+### Speech server recovery (2026-10-29)
 
-Use **Recover VR windows** in the Start menu or the Interfayce tray to bring parked
-apps back minimized on a physical monitor. This works without a headset. **Return
-to desktop** on a VR surface brings that window back visibly.
+The private [Interfayce-Remote-STT repository](https://github.com/lag0matic/Interfayce-Remote-STT) is the maintained server source. Its README covers restoring Windows/Python, NVIDIA runtime prerequisites, pinned packages, model downloads, authentication, login startup and verification. Whisper Turbo is configured for both commands and live captions. The original `remote-stt/` folder here remains historical source, not an automatically synchronized copy.
 
-The optional virtual monitor stays connected when Interfayce exits. Before
-disabling/uninstalling that display driver, run recovery and check that no other
-apps remain on it. Interfayce does not remove the driver during uninstall.
-Recovery records are under `%LOCALAPPDATA%\Interfayce\private-windows`; keep them
-until recovery succeeds. They contain window identities/placement, not contents.
-They are machine/session records, not useful backups for a fresh Windows install.
-A small `InterfayceWindowRecovery` entry in the current user's Windows Run key
-checks existing records at sign-in and exits; it does not start the VR overlay.
-If Discord reopens on the virtual monitor after reboot, use the explicit rescue
-shortcut. Quiet startup recovery deliberately does not match a new app by title.
+A source recovery ZIP and SHA256 checksum are saved in `D:\Interfayce Backups\Speech Server\` at checkpoint `02e3503`. This kit excludes credentials, model weights and CUDA DLLs; it requires downloads and a trusted NVIDIA runtime. Preserve the server's `config.json` separately and securely if retaining its API key matters, or let restoration generate a new key and update Interfayce's settings. The optional old `cuda-runtime` directory can be reused.
+
+Validation: 11 server tests passed; PowerShell syntax checked; the running server passed authenticated readiness plus command and live-caption transcription of a public sample. A full restore on a fresh Windows machine has not yet been exercised. The server was not changed or restarted while creating this backup.
+
+### Upgrading from a version with private VR windows
+
+Exit the old overlay before upgrading. If it left any parked windows, setup uses
+the previously installed recovery helper to return tracked windows minimized.
+Connect a physical monitor if recovery needs another attempt. If an application
+reopened on the virtual monitor after a reboot, use the old **Recover VR windows**
+shortcut before upgrading. The display driver can be removed separately.
 
 Back up these non-secret files if the old installation is still readable:
 

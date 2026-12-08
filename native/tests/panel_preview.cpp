@@ -69,7 +69,7 @@ int wmain(int argc, wchar_t** argv) {
             for (int index = 0; index < 7; ++index) {
                 interfayce::DesktopSurfaceSummary surface{};
                 surface.id = index + 1; surface.label = share ? std::wstring(std::array<const wchar_t*, 7>{L"Discord", L"Browser", L"YouTube Music", L"Spotify", L"Discord", L"Browser", L"Desktop"}[index]) : L"Test window " + std::to_wstring(index + 1);
-                surface.privateEligible = true; surface.reusable = true;
+                surface.reusable = true;
                 desktop.surfaces.push_back(surface);
             }
         }

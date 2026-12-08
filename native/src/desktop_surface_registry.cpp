@@ -516,7 +516,6 @@ vr::Texture_t DesktopPickerTexture::Texture() const {
 }
 
 bool DesktopSurfaceRegistry::Initialize(vr::IVRSystem* system, ID3D11Device* device) {
-    RecoverPrivateWindows();
     system_ = system;
     device_ = device;
     return system_ != nullptr && device_ != nullptr;
@@ -990,6 +989,7 @@ bool DesktopSurfaceRegistry::AssignSource(uint64_t id, const DesktopSource& sour
     found->hoveredSource.reset();
     found->aspectRatio = capture->AspectRatio();
     found->capture = std::move(capture);
+    found->captureSuspended = false;
     // The capture now owns the submitted texture. Rebuild picker pages only
     // when returning to source selection, not throughout the capture lifetime.
     found->additionalPickerPages.clear();
@@ -998,6 +998,12 @@ bool DesktopSurfaceRegistry::AssignSource(uint64_t id, const DesktopSource& sour
     found->sources = {selectedSource};
     found->assignedSource = 0;
     UpdateFrameOverlays(*found);
+    // A favorite can finish launching after the user has left the Desk tab.
+    if (!deckVisible_) {
+        vr::VROverlay()->ClearOverlayTexture(found->overlay);
+        found->capture->Stop();
+        found->captureSuspended = true;
+    }
     return true;
 }
 
@@ -1009,10 +1015,6 @@ bool DesktopSurfaceRegistry::SendPointerEvent(const DesktopSurfaceHit& hit,
         [&hit](const auto& surface) { return surface.id == hit.id; });
     if (found == surfaces_.end() || !found->capture || !found->assignedSource
         || *found->assignedSource >= found->sources.size()) return false;
-    if (found->privateMode) {
-        const auto window = found->sources[*found->assignedSource].window;
-        if (!privateWindows_.Contains(window) || !privateWindows_.AllowInput(window)) return false;
-    }
     if (event == DesktopPointerEvent::PrimaryDown
         || event == DesktopPointerEvent::SecondaryDown) {
         RememberFocusedSurface(found->id);
@@ -1095,10 +1097,6 @@ bool DesktopSurfaceRegistry::SendScrollEvent(const DesktopSurfaceHit& hit,
         [&hit](const auto& surface) { return surface.id == hit.id; });
     if (found == surfaces_.end() || !found->capture || !found->assignedSource
         || *found->assignedSource >= found->sources.size()) return false;
-    if (found->privateMode) {
-        const auto window = found->sources[*found->assignedSource].window;
-        if (!privateWindows_.Contains(window) || !privateWindows_.AllowInput(window)) return false;
-    }
     const auto point = DesktopPointForHit(found->sources[*found->assignedSource], hit.u, hit.v);
     if (!point) return false;
     const auto& source = found->sources[*found->assignedSource];
@@ -1133,8 +1131,6 @@ bool DesktopSurfaceRegistry::ActivateKeyboardHit(const KeyboardSurfaceHit& hit) 
         if (target == surfaces_.end() || !target->capture || !target->assignedSource
             || *target->assignedSource >= target->sources.size()) return false;
         const auto& source = target->sources[*target->assignedSource];
-        if (target->privateMode && (!privateWindows_.Contains(source.window)
-            || !privateWindows_.AllowInput(source.window))) return false;
         if (source.kind == DesktopSource::Kind::Window && source.window != nullptr) {
             PrepareWindowForInput(source.window);
         }
@@ -1222,17 +1218,19 @@ void DesktopSurfaceRegistry::SetHoveredKeyboard(const std::optional<KeyboardSurf
 }
 
 void DesktopSurfaceRegistry::SetHoveredFrame(std::optional<uint64_t> id) {
-    for (const auto& surface : surfaces_) {
+    if (!deckVisible_) return;
+    for (auto& surface : surfaces_) {
         const bool highlighted = (id && *id == surface.id)
             || std::any_of(activeGrabs_.begin(), activeGrabs_.end(), [&surface](const auto& grab) {
                 return grab && grab->id == surface.id;
             });
-        for (const auto frame : surface.frameOverlays) {
-            vr::VROverlay()->SetOverlayAlpha(frame, 0.001F);
-        }
+        if (surface.frameHighlighted == highlighted) continue;
+        bool updated = true;
         for (const auto glow : surface.glowOverlays) {
-            vr::VROverlay()->SetOverlayAlpha(glow, highlighted ? 0.42F : 0.0F);
+            updated = (vr::VROverlay()->SetOverlayAlpha(glow, highlighted ? 0.42F : 0.0F)
+                == vr::VROverlayError_None) && updated;
         }
+        if (updated) surface.frameHighlighted = highlighted;
     }
 }
 
@@ -1248,7 +1246,36 @@ void DesktopSurfaceRegistry::SetDeckVisible(bool visible) {
             vr::VROverlay()->HideOverlay(surface.overlay);
             for (const auto frame : surface.frameOverlays) vr::VROverlay()->HideOverlay(frame);
             for (const auto glow : surface.glowOverlays) vr::VROverlay()->HideOverlay(glow);
+            surface.visible = false;
+            ReleasePointerInput(surface);
+            if (surface.capture) {
+                // Unsubmit the shared texture before releasing its owning resource.
+                vr::VROverlay()->ClearOverlayTexture(surface.overlay);
+                surface.capture->Stop();
+                surface.captureSuspended = true;
+            }
             continue;
+        }
+        if (surface.capture && surface.captureSuspended) {
+            bool resumed = surface.assignedSource
+                && *surface.assignedSource < surface.sources.size()
+                && surface.capture->Start(device_, surface.sources[*surface.assignedSource]);
+            if (resumed) {
+                const auto texture = surface.capture->Texture();
+                resumed = vr::VROverlay()->SetOverlayTexture(surface.overlay, &texture)
+                    == vr::VROverlayError_None;
+            }
+            if (resumed) {
+                surface.captureSuspended = false;
+                surface.aspectRatio = surface.capture->AspectRatio();
+                UpdateFrameOverlays(surface);
+            } else {
+                vr::VROverlay()->ClearOverlayTexture(surface.overlay);
+                surface.capture->Stop();
+                // A closed source returns to selection; allocation failure keeps
+                // the surface hidden and permits retry on the next deck opening.
+                if (!ReturnToPicker(surface.id, DesktopSurfaceManager{}.EnumerateSources())) continue;
+            }
         }
         surface.visible = vr::VROverlay()->ShowOverlay(surface.overlay)
             == vr::VROverlayError_None;
@@ -1259,11 +1286,8 @@ void DesktopSurfaceRegistry::SetDeckVisible(bool visible) {
 }
 
 void DesktopSurfaceRegistry::Update() {
-    privateWindows_.Tick();
     dictation_.Tick();
     const bool voiceChanged = renderedVoiceLabel_ != dictation_.Label();
-    // Keep Windows capture sessions alive for instant restoration, but do not
-    // copy frames or update OpenVR textures while the Desk deck is parked.
     if (!deckVisible_) return;
     renderedVoiceLabel_ = dictation_.Label();
     for (auto& surface : surfaces_) {
@@ -1281,7 +1305,7 @@ void DesktopSurfaceRegistry::Update() {
                 surface.keyboardControlled, surface.keyboardAltered,
                 surface.hoveredKey, std::nullopt);
         }
-        if (!surface.capture) continue;
+        if (!surface.capture || surface.captureSuspended) continue;
         bool sourceLost = false;
         if (surface.assignedSource && *surface.assignedSource < surface.sources.size()) {
             const auto& source = surface.sources[*surface.assignedSource];
@@ -1333,6 +1357,7 @@ bool DesktopSurfaceRegistry::BringToMe(uint64_t id) {
     const auto found = std::find_if(surfaces_.begin(), surfaces_.end(),
         [id](const auto& surface) { return surface.id == id; });
     if (found == surfaces_.end() || !PlaceAtEyeLine(*found)) return false;
+    if (!deckVisible_ || found->captureSuspended) return false;
     found->visible = vr::VROverlay()->ShowOverlay(found->overlay) == vr::VROverlayError_None;
     if (found->visible) {
         for (const auto frame : found->frameOverlays) vr::VROverlay()->ShowOverlay(frame);
@@ -1342,7 +1367,7 @@ bool DesktopSurfaceRegistry::BringToMe(uint64_t id) {
 }
 
 bool DesktopSurfaceRegistry::BringAllToMe() {
-    if (surfaces_.empty()) return false;
+    if (surfaces_.empty() || !deckVisible_) return false;
     for (auto& grab : activeGrabs_) grab.reset();
     activeScale_.reset();
 
@@ -1372,6 +1397,10 @@ bool DesktopSurfaceRegistry::BringAllToMe() {
     }
 
     for (auto& surface : surfaces_) {
+        if (surface.captureSuspended) {
+            allPlaced = false;
+            continue;
+        }
         surface.visible = vr::VROverlay()->ShowOverlay(surface.overlay)
             == vr::VROverlayError_None;
         if (!surface.visible) {
@@ -1403,10 +1432,6 @@ bool DesktopSurfaceRegistry::ReturnToPicker(
     const auto found = std::find_if(surfaces_.begin(), surfaces_.end(),
         [id](const auto& surface) { return surface.id == id; });
     if (found == surfaces_.end() || found->keyboard) return false;
-    if (found->privateMode && found->assignedSource) {
-        if (!privateWindows_.Return(found->sources[*found->assignedSource].window, false)) return false;
-        found->privateMode = false;
-    }
     // Prepare the replacement before releasing the capture. Allocation failure
     // must leave a usable surface, not a null picker or a stale submitted handle.
     auto picker = std::make_unique<DesktopPickerTexture>();
@@ -1435,6 +1460,7 @@ bool DesktopSurfaceRegistry::ReturnToPicker(
     ReleasePointerInput(*found);
     if (found->capture) found->capture->Stop();
     found->capture.reset();
+    found->captureSuspended = false;
     found->sources = sources;
     found->assignedSource.reset();
     found->hoveredSource.reset();
@@ -1450,8 +1476,6 @@ bool DesktopSurfaceRegistry::Close(uint64_t id) {
     const auto found = std::find_if(surfaces_.begin(), surfaces_.end(),
         [id](const auto& surface) { return surface.id == id; });
     if (found == surfaces_.end()) return false;
-    if (found->privateMode && found->assignedSource
-        && !privateWindows_.Return(found->sources[*found->assignedSource].window, false)) return false;
     for (auto& grab : activeGrabs_) {
         if (grab && grab->id == id) grab.reset();
     }
@@ -1461,31 +1485,6 @@ bool DesktopSurfaceRegistry::Close(uint64_t id) {
     DestroySurfaceOverlays(*found);
     surfaces_.erase(found);
     return true;
-}
-
-bool DesktopSurfaceRegistry::TogglePrivate(uint64_t id, std::wstring& message) {
-    auto found = std::find_if(surfaces_.begin(), surfaces_.end(), [id](const auto& s) { return s.id == id; });
-    if (found == surfaces_.end() || !found->assignedSource) return false;
-    const auto& source = found->sources[*found->assignedSource];
-    if (source.kind != DesktopSource::Kind::Window) return false;
-    if (found->privateMode) {
-        const bool tracked = privateWindows_.Contains(source.window);
-        if (!privateWindows_.Return(source.window, true)) { message = L"Recovery pending; try again"; return false; }
-        if (!tracked && IsWindow(source.window)) ShowWindowAsync(source.window, SW_RESTORE);
-        found->privateMode = false;
-        message = L"Window returned to desktop";
-        return true;
-    }
-    message = L"Could not keep this window in VR";
-    const bool parked = privateWindows_.Park(source.window, message);
-    found->privateMode = parked || privateWindows_.Contains(source.window);
-    return parked;
-}
-
-void DesktopSurfaceRegistry::RecoverPrivate() {
-    privateWindows_.RecoverAll();
-    RecoverPrivateWindows(true);
-    // Keep privateMode set so later input cannot automatically reopen recovered windows.
 }
 
 bool DesktopSurfaceRegistry::BeginGrab(uint64_t id, DesktopGrabHand hand,
@@ -1576,9 +1575,7 @@ std::vector<DesktopSurfaceSummary> DesktopSurfaceRegistry::Summaries() const {
     summaries.reserve(surfaces_.size());
     for (const auto& surface : surfaces_) {
         summaries.push_back({surface.id, surface.label, surface.visible,
-            !surface.keyboard && surface.capture != nullptr, surface.locked,
-            surface.assignedSource && surface.sources[*surface.assignedSource].kind == DesktopSource::Kind::Window,
-            surface.privateMode});
+            !surface.keyboard && surface.capture != nullptr, surface.locked});
     }
     return summaries;
 }
@@ -1592,7 +1589,6 @@ void DesktopSurfaceRegistry::ReleasePointerInput(Surface& surface) {
 void DesktopSurfaceRegistry::Shutdown() {
     dictation_.Shutdown();
     for (auto& surface : surfaces_) ReleasePointerInput(surface);
-    privateWindows_.RecoverAll();
     for (auto& grab : activeGrabs_) grab.reset();
     activeScale_.reset();
     focusedSurfaceId_.reset();

@@ -1,5 +1,10 @@
 #include "process_loopback_capture.h"
 #include "audio_endpoint_renderer.h"
+#include "broadcast_events.h"
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <ctime>
 
 #include <Windows.h>
 
@@ -15,35 +20,10 @@
 
 namespace {
 
-void ApplyBroadcastGain(const std::int16_t* input, std::uint32_t frames,
-        double gainDb, std::vector<std::int16_t>& output) {
-    const double multiplier = std::pow(10.0, gainDb / 20.0);
-    constexpr double knee = 0.85;
-    constexpr double headroom = 1.0 - knee;
-    output.resize(static_cast<std::size_t>(frames) * 2);
-    for (std::size_t index = 0; index < output.size(); ++index) {
-        double value = static_cast<double>(input[index]) / 32768.0 * multiplier;
-        const double magnitude = std::abs(value);
-        if (magnitude > knee) {
-            const double limited = knee + headroom
-                * (1.0 - std::exp(-(magnitude - knee) / headroom));
-            value = std::copysign(limited, value);
-        }
-        value = std::clamp(value, -1.0, 32767.0 / 32768.0);
-        output[index] = static_cast<std::int16_t>(std::lround(value * 32768.0));
-    }
-}
-
-int RunProbe(std::uint32_t processId, double seconds, const char* heading,
-        const interfayce::ProcessLoopbackPcmSink& sink = {},
-        const interfayce::ProcessLoopbackStopPredicate& shouldStop = {}) {
+int RunProbe(std::uint32_t processId, double seconds, const char* heading) {
     std::wstring error;
-    const auto stats = interfayce::CaptureProcessLoopback(
-        processId,
-        std::chrono::milliseconds(static_cast<long long>(seconds * 1000.0)),
-        error,
-        sink,
-        shouldStop);
+    const auto stats = interfayce::CaptureProcessLoopback(processId,
+        std::chrono::milliseconds(static_cast<long long>(seconds * 1000.0)), error);
     if (!stats) {
         std::wcerr << L"Process-loopback probe failed: " << error << L'\n';
         return 1;
@@ -60,6 +40,88 @@ int RunProbe(std::uint32_t processId, double seconds, const char* heading,
               << "peak\t" << stats->peak << '\n'
               << "discontinuities\t" << stats->discontinuities << '\n';
     return stats->totalFrames > 0 ? 0 : 1;
+}
+
+// State transitions only. No samples, song titles or continuous meter logging.
+void LogRoute(const std::wstring& message) {
+    wchar_t local[MAX_PATH]{};
+    const auto length = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+    if (!length || length >= MAX_PATH) return;
+    auto dir = std::filesystem::path(local) / L"Interfayce" / L"logs";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    auto file = dir / L"broadcast.log";
+    const auto bytes = std::filesystem::file_size(file, ec);
+    std::wofstream log(file, !ec && bytes >= 128 * 1024 ? std::ios::trunc : std::ios::app);
+    const auto now = std::time(nullptr);
+    std::tm stamp{};
+    localtime_s(&stamp, &now);
+    log << std::put_time(&stamp, L"%F %T") << L" " << message << L'\n';
+}
+
+int RunBroadcast(const wchar_t* source, std::chrono::milliseconds duration, double gainDb) {
+    using namespace std::chrono;
+    using namespace interfayce;
+    const HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, kBroadcastStopEvent);
+    const HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, kBroadcastReadyEvent);
+    if (!stop || !ready) {
+        if (stop) CloseHandle(stop);
+        if (ready) CloseHandle(ready);
+        return 1;
+    }
+    const auto deadline = steady_clock::now() + duration;
+    const double gain = std::pow(10.0, gainDb / 20.0);
+    int retryMs = 500;
+    bool everReady = false;
+    std::wstring lastProblem;
+    ResetEvent(ready);
+    while (steady_clock::now() < deadline && WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
+        std::wstring error;
+        const auto pid = FindProcessTreeRoot(source);
+        const HANDLE process = pid ? OpenProcess(SYNCHRONIZE, FALSE, *pid) : nullptr;
+        if (process) {
+            AudioEndpointRenderer renderer;
+            if (renderer.Start(L"CABLE Input (VB-Audio Virtual Cable)", error)) {
+                bool connected = false;
+                auto stopped = [&] {
+                    if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT ||
+                        WaitForSingleObject(process, 0) != WAIT_TIMEOUT) return true;
+                    if (!connected) {
+                        connected = everReady = true;
+                        SetEvent(ready);
+                        LogRoute(std::wstring(L"Connected ") + source + L" PID " + std::to_wstring(*pid));
+                    }
+                    return false;
+                };
+                const auto began = steady_clock::now();
+                const auto remaining = duration_cast<milliseconds>(deadline - began);
+                if (remaining.count() > 0)
+                    CaptureProcessLoopback(*pid, remaining, error, &renderer, gain, stopped);
+                ResetEvent(ready);
+                if (steady_clock::now() - began >= seconds(5)) {
+                    retryMs = 500;
+                    lastProblem.clear();
+                }
+                if (error.empty()) error = L"Source process exited.";
+            }
+            CloseHandle(process);
+        } else {
+            error = std::wstring(L"Waiting for ") + source;
+        }
+        const auto left = duration_cast<milliseconds>(deadline - steady_clock::now()).count();
+        if (left <= 0 || WaitForSingleObject(stop, 0) != WAIT_TIMEOUT) break;
+        if (error != lastProblem) {
+            LogRoute(L"Reconnecting: " + error);
+            lastProblem = error;
+        }
+        if (WaitForSingleObject(stop, static_cast<DWORD>((std::min<long long>)(left, retryMs))) != WAIT_TIMEOUT) break;
+        retryMs = (std::min)(retryMs * 2, 4000);
+    }
+    ResetEvent(ready);
+    CloseHandle(ready);
+    CloseHandle(stop);
+    LogRoute(L"Broadcast stopped.");
+    return everReady ? 0 : 1;
 }
 
 } // namespace
@@ -108,12 +170,8 @@ int main(int argc, char** argv) {
     int durationArgument = 2;
     const char* heading = "PROCESS_LOOPBACK";
     if (spotifyProbe || applicationBroadcast) {
-        const bool chrome = chromeBroadcast;
-        targetProcess = interfayce::FindProcessTreeRoot(
-            chrome ? L"chrome.exe" : youtubeBroadcast ? L"YouTube Music.exe" : L"Spotify.exe");
-        heading = youtubeBroadcast ? "YOUTUBE_INTERFAYCE_BROADCAST" : chrome ? "CHROME_INTERFAYCE_BROADCAST"
-            : spotifyBroadcast ? "SPOTIFY_INTERFAYCE_BROADCAST"
-            : "SPOTIFY_PROCESS_LOOPBACK";
+        if (spotifyProbe) targetProcess = interfayce::FindProcessTreeRoot(L"Spotify.exe");
+        heading = "SPOTIFY_PROCESS_LOOPBACK";
     } else if (argc > 2) {
         try {
             targetProcess = static_cast<std::uint32_t>(std::stoul(argv[2]));
@@ -124,7 +182,7 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    if (!targetProcess) {
+    if (!applicationBroadcast && !targetProcess) {
         std::cerr << ((spotifyProbe || applicationBroadcast)
             ? (chromeBroadcast
                 ? "Chrome is not running; no audio process tree is available.\n"
@@ -165,29 +223,10 @@ int main(int argc, char** argv) {
     }
     int result = 0;
     if (applicationBroadcast) {
-        constexpr wchar_t kBroadcastStopEventName[] = L"Local\\InterfayceBroadcastStop";
-        const HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, kBroadcastStopEventName);
-        interfayce::AudioEndpointRenderer renderer;
-        std::wstring error;
-        if (!renderer.Start(L"CABLE Input (VB-Audio Virtual Cable)", error)) {
-            std::wcerr << L"Broadcast did not start: " << error << L'\n';
-            if (stopEvent != nullptr) CloseHandle(stopEvent);
-            uninitialize();
-            return 1;
-        }
-        std::vector<std::int16_t> boostedSamples;
-        result = RunProbe(*targetProcess, seconds, heading,
-            [&renderer, &boostedSamples, broadcastGainDb](
-                        const std::int16_t* samples, std::uint32_t frames,
-                        std::wstring& sinkError) {
-                ApplyBroadcastGain(samples, frames, broadcastGainDb, boostedSamples);
-                return renderer.Write(boostedSamples.data(), frames, sinkError);
-            }, [stopEvent] {
-                return stopEvent != nullptr
-                    && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0;
-            });
-        renderer.Stop();
-        if (stopEvent != nullptr) CloseHandle(stopEvent);
+        const wchar_t* source = chromeBroadcast ? L"chrome.exe"
+            : youtubeBroadcast ? L"YouTube Music.exe" : L"Spotify.exe";
+        result = RunBroadcast(source,
+            std::chrono::milliseconds(static_cast<long long>(seconds * 1000)), broadcastGainDb);
     } else {
         result = RunProbe(*targetProcess, seconds, heading);
     }

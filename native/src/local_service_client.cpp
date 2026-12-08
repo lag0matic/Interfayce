@@ -40,7 +40,14 @@ std::optional<std::string> LocalServiceToken() {
 }
 std::optional<std::string> LocalHttpRequest(std::string_view method, std::string_view path,
                                             std::chrono::milliseconds timeout,
-                                            std::string_view body) {
+                                            std::string_view body,
+                                            std::pair<std::string_view, std::string_view> extraHeader) {
+    std::string header;
+    if (!extraHeader.first.empty()) {
+        if (extraHeader.first.find_first_of(":\r\n") != std::string_view::npos ||
+            extraHeader.second.find_first_of("\r\n") != std::string_view::npos) return std::nullopt;
+        header = std::string(extraHeader.first) + ": " + std::string(extraHeader.second) + "\r\n";
+    }
     const auto serviceToken = LocalServiceToken();
     if (!serviceToken) return std::nullopt;
     WSADATA winsock{};
@@ -93,7 +100,7 @@ std::optional<std::string> LocalHttpRequest(std::string_view method, std::string
     const std::string request = std::string(method) + " " + std::string(path)
         + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(kVoiceServicePort)
         + "\r\nX-Interfayce-Token: " + *serviceToken
-        + "\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: "
+        + "\r\n" + header + "Connection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: "
         + std::to_string(body.size()) + "\r\n\r\n" + std::string(body);
     size_t sent = 0;
     while (sent < request.size()) {

@@ -33,9 +33,17 @@ def test_stale_success_becomes_unknown_and_wire_has_fixed_services():
     with patch('interfayce.service_health.time.monotonic', return_value=100):
         health.set('TTS', 'good', 'Available')
         assert 'TTS\tgood\tAvailable' in health.wire()
-    with patch('interfayce.service_health.time.monotonic', return_value=146):
+    with patch('interfayce.service_health.time.monotonic', return_value=220):
+        assert 'TTS\tgood\tAvailable' in health.wire()
+    with patch('interfayce.service_health.time.monotonic', return_value=251):
         assert 'TTS\tunknown\t' in health.wire()
         assert len(health.wire().splitlines()) == 4
+
+
+def test_tts_polling_is_quiet_and_recovery_is_bounded():
+    assert ServiceHealth.poll_interval('TTS', 'good') == 120
+    assert ServiceHealth.poll_interval('TTS', 'offline') == 60
+    assert ServiceHealth.poll_interval('STT', 'good') == 15
 
 
 def test_muted_tts_does_not_contact_server():
@@ -45,3 +53,18 @@ def test_muted_tts_does_not_contact_server():
          patch('interfayce.service_health.check_json') as request:
         assert health.check('TTS') == ('unknown', 'Muted')
         request.assert_not_called()
+
+
+def test_command_and_streaming_model_readiness_share_one_probe():
+    remote = RemoteSttTranscriber("http://127.0.0.1:5010", "commands", fallback=Mock())
+    health = ServiceHealth(remote)
+    report = {"streaming_model": "captions", "models": {
+        "commands": {"loaded": True}, "captions": {"loaded": False}}}
+    with patch("interfayce.service_health.check_json", return_value=report) as request, patch.object(remote, "_headers", return_value={}):
+        assert health.check("STT")[0] == "unknown"
+        report["models"]["captions"]["loaded"] = True
+        assert health.check("STT")[0] == "good"
+        report["models"]["captions"]["error"] = "model failed"
+        assert health.check("STT")[0] == "backup"
+        assert request.call_count == 3
+        remote.fallback.warm.assert_called_once()
