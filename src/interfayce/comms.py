@@ -59,6 +59,7 @@ class CommsDictation:
         self._result_cue = result_cue
         self._publish_lock = threading.RLock()
         self._suppress_live = False
+        self._rollover_timer = None
         # Accepted for settings/backward compatibility. Push-to-talk is bounded
         # by button release and a hard safety maximum, not silence detection.
         del silence_auto_stop_seconds, merge_window_seconds
@@ -79,11 +80,12 @@ class CommsDictation:
             self._snapshot = CommsSnapshot(state, transcript)
 
     def start(self) -> CommsSnapshot:
-        with self._state_lock:
+        with self._publish_lock, self._state_lock:
             thread = self._thread
             if thread is not None and thread.is_alive():
                 return self._snapshot
 
+            self._cancel_rollover()
             self._suppress_live = False
             self._stop.clear()
             self._snapshot = CommsSnapshot("LISTENING")
@@ -112,6 +114,7 @@ class CommsDictation:
 
     def clear(self) -> CommsSnapshot:
         with self._publish_lock:
+            self._cancel_rollover()
             self._suppress_live = True
             self._osc.clear_chatbox()
         current = self.snapshot()
@@ -125,6 +128,7 @@ class CommsDictation:
         if not text:
             raise ValueError("Comms shortcut is empty.")
         with self._publish_lock:
+            self._cancel_rollover()
             self._suppress_live = True
             self._osc.send_chatbox_message(text)
         thread = self._thread
@@ -133,11 +137,35 @@ class CommsDictation:
         LOGGER.info("Comms shortcut sent: chars=%s", len(text))
         return self.snapshot()
 
+    def _cancel_rollover(self):
+        if self._rollover_timer is not None:
+            self._rollover_timer.cancel()
+            self._rollover_timer = None
+
+    def _schedule_rollover(self, publisher, transcript):
+        def finish():
+            with self._publish_lock:
+                if self._rollover_timer is not timer:
+                    return
+                self._rollover_timer = None
+                try:
+                    displayed = publisher.update(transcript, final=True)
+                    self._set_snapshot("SENT", displayed)
+                except Exception as error:
+                    LOGGER.exception("Delayed caption failed")
+                    self._set_snapshot("ERROR", str(error))
+
+        timer = threading.Timer(max(0, publisher.rollover_at - publisher.clock()), finish)
+        timer.daemon = True
+        self._rollover_timer = timer
+        timer.start()
+
     def _run(self) -> None:
         if not self._command_lock.acquire(blocking=False):
             self._set_snapshot("ERROR", "Voice capture is already active.")
             return
         LOGGER.info("Comms push-to-talk capture started")
+        mic_held = True
         live = None
         publisher = None
 
@@ -162,6 +190,8 @@ class CommsDictation:
             audio = capture_with_cues(
                 self._capture, self._stop, max_seconds=30.0, cue=self._cue,
                 end_async=self._result_cue is not None, **capture_options)
+            self._command_lock.release()
+            mic_held = False
             released = time.monotonic()
             self._set_snapshot("TRANSCRIBING")
             if hasattr(audio, "frame_data") and not audio.frame_data:
@@ -177,19 +207,6 @@ class CommsDictation:
             else:
                 transcript = self._transcriber.transcribe(audio)
             transcript = clean_transcript(transcript)
-            if transcript and publisher is not None:
-                # Keep the reading pause on release too. Never sleep holding
-                # the publish lock: clear/shortcuts must suppress this flush.
-                while True:
-                    with self._publish_lock:
-                        if self._suppress_live:
-                            break
-                        displayed = publisher.update(transcript, final=True)
-                        pending = publisher.pending_rollover
-                    if not pending:
-                        transcript = displayed
-                        break
-                    time.sleep(0.05)
             with self._publish_lock:
                 if self._suppress_live:
                     self._set_snapshot("CLEARED")
@@ -198,6 +215,11 @@ class CommsDictation:
                     if publisher is None:
                         transcript = fit_chatbox_text(transcript)
                         self._osc.send_chatbox_message(transcript)
+                    else:
+                        displayed = publisher.update(transcript, final=True)
+                        if publisher.pending_rollover:
+                            self._schedule_rollover(publisher, transcript)
+                        transcript = displayed
                     LOGGER.info("Comms transcript sent: chars=%s release_to_send=%.3fs live=%s",
                                 len(transcript), time.monotonic() - released, live is not None)
                     self._set_snapshot("SENT", transcript)
@@ -217,7 +239,8 @@ class CommsDictation:
             self._set_typing(False)
             if hasattr(self._osc, "set_busy"):
                 self._osc.set_busy(False)
-            self._command_lock.release()
+            if mic_held:
+                self._command_lock.release()
             LOGGER.info("Comms push-to-talk stopped")
 
     def _set_typing(self, is_typing: bool) -> None:

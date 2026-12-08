@@ -9,7 +9,7 @@
 // microphone, network requests, focus changes, or keystrokes.
 namespace interfayce {
 std::optional<std::string> LocalHttpRequest(std::string_view, std::string_view,
-    std::chrono::milliseconds, std::string_view) { throw std::runtime_error("Unexpected HTTP"); }
+    std::chrono::milliseconds, std::string_view, std::pair<std::string_view, std::string_view>) { throw std::runtime_error("Unexpected HTTP"); }
 }
 void Check(bool condition) { if (!condition) throw std::runtime_error("Check failed"); }
 void Pump(interfayce::KeyboardDictation& dictation) {

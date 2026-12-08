@@ -59,3 +59,21 @@ def test_wire_snapshot_preserves_binary_art_and_sanitizes_track_fields():
     header, received_art = runtime.music_snapshot().split(b'\n', 1)
     assert header == b'youtube\tPLAYING\tArtist name\tSong name'
     assert received_art == art
+
+
+def test_known_art_revision_skips_bytes_and_same_track_refreshes_late_art():
+    from interfayce.voice_service import VoiceRuntime
+    runtime = VoiceRuntime.__new__(VoiceRuntime)
+    song = SimpleNamespace(artist="", title="Title")
+    runtime._song_media = SimpleNamespace(current_snapshot=AsyncMock(side_effect=[
+        ("youtube", song, True, art) for art in (b"first", b"first", b"updated", b"")]))
+    def query(previous):
+        header, art = runtime.music_snapshot(previous).split(b"\n", 1)
+        return header.split(b"\t")[-1].decode(), art
+    first, art = query("none")
+    assert art == b"first"
+    assert query(first) == (first, b"")
+    updated, art = query(first)
+    assert updated != first and art == b"updated"
+    empty, art = query(updated)
+    assert empty != updated and art == b""

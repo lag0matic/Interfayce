@@ -92,6 +92,13 @@ class PearApi:
     def song(self):
         return self.request("song") or {}
 
+    def volume(self) -> tuple[int, bool]:
+        data = self.request("volume")
+        level = data.get("state") if isinstance(data, dict) else None
+        if type(level) not in (float, int) or not 0 <= level <= 100:
+            raise PearError("I couldn't read YouTube Music's current volume.")
+        return round(level), data.get("isMuted") is True
+
     def control(self, operation):
         routes = {"previous": "previous", "next": "next", "toggle": "toggle-play",
                   "pause": "pause", "resume": "play", "play": "play"}

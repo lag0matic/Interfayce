@@ -480,11 +480,12 @@ struct MusicPlaybackState {
     bool playing{};
     std::optional<std::string> artwork;
     std::optional<bool> youtube;
+    std::string artRevision;
 };
 
-MusicPlaybackState ReadMusicNowPlaying(const std::filesystem::path& projectRoot) {
-    static_cast<void>(projectRoot);
-    const auto response = LocalHttpRequest("GET", "/music/snapshot", std::chrono::seconds(5));
+MusicPlaybackState ReadMusicNowPlaying(const std::string& knownRevision) {
+    const auto response = LocalHttpRequest("GET", "/music/snapshot", std::chrono::seconds(5), {},
+        {"X-Interfayce-Art", knownRevision.empty() ? "none" : knownRevision});
     if (!response || response->empty()) return {L"No track from selected player", false, std::string{}};
     const auto headerEnd = response->find('\n');
     const auto providerEnd = response->find('\t');
@@ -496,10 +497,17 @@ MusicPlaybackState ReadMusicNowPlaying(const std::filesystem::path& projectRoot)
     const auto provider = response->substr(0, providerEnd);
     if (provider != "youtube" && provider != "spotify") return {};
     const auto artist = response->substr(statusEnd + 1, artistEnd - statusEnd - 1);
-    const auto title = response->substr(artistEnd + 1, headerEnd - artistEnd - 1);
-    return {title.empty() ? L"No track from selected player" : Utf8ToWide(artist + " - " + title),
+    const auto revisionStart = response->find('\t', artistEnd + 1);
+    const bool versioned = revisionStart < headerEnd;
+    const auto titleEnd = versioned ? revisionStart : headerEnd;
+    const auto title = response->substr(artistEnd + 1, titleEnd - artistEnd - 1);
+    const auto revision = versioned ? response->substr(revisionStart + 1, headerEnd - revisionStart - 1) : "";
+    const bool unchanged = versioned && !knownRevision.empty() && revision == knownRevision;
+    const auto label = artist.empty() ? title : artist + " - " + title;
+    return {title.empty() ? L"No track from selected player" : Utf8ToWide(label),
         response->substr(providerEnd + 1, statusEnd - providerEnd - 1) == "PLAYING",
-        response->substr(headerEnd + 1), provider == "youtube"};
+        unchanged ? std::nullopt : std::optional{response->substr(headerEnd + 1)},
+        provider == "youtube", revision};
 }
 
 struct TtsSettingsState {
@@ -1496,7 +1504,8 @@ int main(int argc, char** argv) {
     std::optional<vr::HmdMatrix34_t> sessionBaseline;
     bool playspaceAdjusted = false;
     bool dragFaulted = false;
-    int selectedDeck = 0;
+    using interfayce::panel::Deck;
+    Deck selectedDeck = Deck::Music;
     std::wstring musicLine = initialMusicLine;
     bool musicPlaying = false;
     std::wstring desktopLine = DesktopSurfaceLine(0);
@@ -1556,7 +1565,8 @@ int main(int argc, char** argv) {
     interfayce::AsyncActions<std::optional<std::string>> musicMicActions;
     interfayce::AsyncActions<std::optional<std::string>> musicTransport;
     bool musicMicReleased = true;
-    bool serviceUiDirty = false;
+    bool panelDirty = false;
+    std::chrono::steady_clock::time_point nextRenderAttempt{};
     const auto stopAssistantMic = [&] {
         const auto token = std::exchange(assistantMicHeldToken, {});
         assistantMicActions.Submit([token] {
@@ -1566,7 +1576,7 @@ int main(int argc, char** argv) {
             if (!stopped) assistantState.status = L"MIC RELEASE ERROR";
             renderer.SetAssistantStatus(assistantState.status, assistantState.transcript,
                 assistantState.response, assistantState.active);
-            serviceUiDirty = true;
+            panelDirty = true;
         }, true);
     };
     bool discardCommsPoll = false;
@@ -1577,7 +1587,7 @@ int main(int argc, char** argv) {
                 commsState = changed.value_or(CommsState{L"COMMS ERROR", L"Voice service did not respond", false});
                 renderer.SetCommsStatus(commsState.status, commsState.transcript, commsState.active);
                 nextCommsPoll = std::chrono::steady_clock::now();
-                serviceUiDirty = true;
+                panelDirty = true;
             }, path == "/comms/stop");
     };
     const auto stopMusicMic = [&] {
@@ -1587,7 +1597,7 @@ int main(int argc, char** argv) {
         }, [&](auto stopped) {
             if (musicVoiceCommand.valid())
                 renderer.SetMusicVoiceStatus(stopped ? L"PROCESSING..." : L"VOICE STOP ERROR", false);
-            serviceUiDirty = true;
+            panelDirty = true;
         }, true);
     };
     std::vector<PendingFavoriteCapture> pendingFavoriteCaptures;
@@ -1651,12 +1661,8 @@ int main(int argc, char** argv) {
                     std::cerr << "Could not launch the desktop settings window.\n";
                 }
             } else {
-                if (*trayAction == interfayce::TrayAction::RecoverWindows) {
-                    desktopSurfaces.RecoverPrivate();
-                } else {
-                    restartRequested = *trayAction == interfayce::TrayAction::Restart;
-                    running = false;
-                }
+                restartRequested = *trayAction == interfayce::TrayAction::Restart;
+                running = false;
             }
         }
         if (shutdownEvent != nullptr && WaitForSingleObject(shutdownEvent, 0) == WAIT_OBJECT_0) {
@@ -1668,6 +1674,7 @@ int main(int argc, char** argv) {
         }
         if (healthPoll.valid() && healthPoll.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             const auto [result, slimeHealthy] = healthPoll.get();
+            const bool availabilityChanged = voiceServiceAvailable != result.has_value() || slimeReachable != slimeHealthy;
             if (!voiceServiceAvailable && result && !musicVoiceCommand.valid() && !musicMicActions.Busy()) {
                 renderer.SetMusicVoiceStatus(L"VOICE READY", false);
             }
@@ -1680,10 +1687,8 @@ int main(int argc, char** argv) {
                 mountReady = false;
             }
             renderer.SetSlimeAvailable(slimeAvailable);
-            renderer.SetServiceStatus(result ? Utf8ToWide(*result) : L"TTS\toffline\tLocal voice service unavailable\nSTT\toffline\tLocal voice service unavailable\nLLM\toffline\tLocal voice service unavailable\nSPOTIFY\tunknown\tLocal voice service unavailable");
-            if (!rawPanel && renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(), rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto texture = renderer.Texture(); vr::VROverlay()->SetOverlayTexture(wristOverlay, &texture);
-            }
+            const auto healthChanged = renderer.SetServiceStatus(result ? Utf8ToWide(*result) : L"TTS\toffline\tLocal voice service unavailable\nSTT\toffline\tLocal voice service unavailable\nLLM\toffline\tLocal voice service unavailable\nSPOTIFY\tunknown\tLocal voice service unavailable");
+            if (healthChanged || availabilityChanged) panelDirty = true;
         }
         if (!healthPoll.valid() && std::chrono::steady_clock::now() >= nextHealthPoll) {
             nextHealthPoll = std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -1700,21 +1705,13 @@ int main(int argc, char** argv) {
                 renderer.SetPerformance(performance);
                 clockText = updatedClock;
                 renderer.SetClockText(clockText);
-                if (!rawPanel && renderer.Initialize(system, selectedDeck, musicLine,
-                        musicArtPath.wstring(), rigLine, rigSlots, mountReady, desktopPanel)) {
-                    const auto updatedTexture = renderer.Texture();
-                    vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-                }
+                panelDirty = true;
             }
         }
         if (pressFeedbackActive && std::chrono::steady_clock::now() >= pressFeedbackUntil) {
             pressFeedbackActive = false;
             renderer.SetPressFeedback(0.0F, 0.0F, false);
-            if (!rawPanel && renderer.Initialize(system, selectedDeck, musicLine,
-                    musicArtPath.wstring(), rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-            }
+            panelDirty = true;
         }
         const auto wristFadeNow = std::chrono::steady_clock::now();
         const float wristFadeSeconds = static_cast<float>((std::min)(
@@ -1748,10 +1745,7 @@ int main(int argc, char** argv) {
                 || desktopPanel.inputBlockingAvailable != desktopInputBlocking.Available()) {
                 desktopPanel.blockGameInput = desktopInputBlocking.Enabled();
                 desktopPanel.inputBlockingAvailable = desktopInputBlocking.Available();
-                if (!rawPanel && renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(), rigLine, rigSlots, mountReady, desktopPanel)) {
-                    const auto texture = renderer.Texture();
-                    vr::VROverlay()->SetOverlayTexture(wristOverlay, &texture);
-                }
+                panelDirty = true;
             }
         }
         // Determine aim before submitting action priorities, so entering a
@@ -1767,7 +1761,7 @@ int main(int argc, char** argv) {
             vr::VROverlayIntersectionResults_t wristHit{};
             if (wristHand && wristAlpha >= 0.30F
                 && vr::VROverlay()->ComputeOverlayIntersection(wristOverlay, &ray, &wristHit))
-                return selectedDeck == 1;
+                return selectedDeck == Deck::Desk;
             return desktopSurfaces.HitTest(ray).has_value()
                 || desktopSurfaces.KeyboardHitTest(ray).has_value()
                 || desktopSurfaces.FrameHitTest(ray).has_value();
@@ -1878,7 +1872,6 @@ int main(int argc, char** argv) {
         std::optional<size_t> desktopLockIndex;
         std::optional<size_t> desktopReuseIndex;
         std::optional<size_t> desktopCloseIndex;
-        std::optional<size_t> desktopPrivateIndex;
         std::optional<interfayce::DesktopSurfaceHit> desktopSurfaceHit;
         std::optional<interfayce::KeyboardSurfaceHit> keyboardSurfaceHit;
         std::optional<interfayce::DesktopSurfaceHit> leftDesktopSurfaceHit;
@@ -1916,22 +1909,22 @@ int main(int argc, char** argv) {
                     const float dy = y - centerY;
                     return dx * dx + dy * dy <= radius * radius;
                 };
-                desktopInputBlockHit = selectedDeck == 1 && interfayce::DesktopBlockButton::Contains(x, y);
-                dragModeHit = selectedDeck == 2 && interfayce::panel::DragMode.Contains(x, y);
+                desktopInputBlockHit = selectedDeck == Deck::Desk && interfayce::DesktopBlockButton::Contains(x, y);
+                dragModeHit = selectedDeck == Deck::Space && interfayce::panel::DragMode.Contains(x, y);
                 const auto restoreX = x - 199.0F;
                 const auto restoreY = y - 250.0F;
-                restoreButtonHit = selectedDeck == 2 && playspaceAdjusted
+                restoreButtonHit = selectedDeck == Deck::Space && playspaceAdjusted
                     && restoreX * restoreX + restoreY * restoreY <= 98.0F * 98.0F;
-                musicMicHit = selectedDeck == 0 && circleHit(520, 225, 35);
-                musicBroadcastHit = selectedDeck == 0 && !musicProviderSwitchPending && circleHit(520, 145, 35);
-                musicBroadcastSourceHit = selectedDeck == 0 && !musicProviderSwitchPending && interfayce::panel::MusicBroadcastSource.Contains(x, y);
-                musicProviderHit = selectedDeck == 0 && interfayce::panel::MusicPlayer.Contains(x, y)
+                musicMicHit = selectedDeck == Deck::Music && circleHit(520, 225, 35);
+                musicBroadcastHit = selectedDeck == Deck::Music && !musicProviderSwitchPending && circleHit(520, 145, 35);
+                musicBroadcastSourceHit = selectedDeck == Deck::Music && !musicProviderSwitchPending && interfayce::panel::MusicBroadcastSource.Contains(x, y);
+                musicProviderHit = selectedDeck == Deck::Music && interfayce::panel::MusicPlayer.Contains(x, y)
                     && !musicProviderSwitchPending && !musicProviderChange.valid() && !musicVoiceCommand.valid() && !musicMicActions.Busy() && !musicTransport.Busy();
-                musicPreviousHit = selectedDeck == 0 && musicAvailable && !musicProviderSwitchPending && circleHit(140, 287, 39);
-                musicToggleHit = selectedDeck == 0 && musicAvailable && !musicProviderSwitchPending && circleHit(384, 287, 49);
-                musicNextHit = selectedDeck == 0 && musicAvailable && !musicProviderSwitchPending && circleHit(628, 287, 39);
-                commsClearHit = selectedDeck == 5 && circleHit(560, 285, 40);
-                if (selectedDeck == 5 && y >= 198.0F && y <= 236.0F) {
+                musicPreviousHit = selectedDeck == Deck::Music && musicAvailable && !musicProviderSwitchPending && circleHit(140, 287, 39);
+                musicToggleHit = selectedDeck == Deck::Music && musicAvailable && !musicProviderSwitchPending && circleHit(384, 287, 49);
+                musicNextHit = selectedDeck == Deck::Music && musicAvailable && !musicProviderSwitchPending && circleHit(628, 287, 39);
+                commsClearHit = selectedDeck == Deck::Comms && circleHit(560, 285, 40);
+                if (selectedDeck == Deck::Comms && y >= 198.0F && y <= 236.0F) {
                     constexpr std::array<float, 4> shortcutLeft{42, 218, 394, 570};
                     for (size_t index = 0; index < shortcutLeft.size(); ++index) {
                         if (!commsShortcuts[index].empty() && x >= shortcutLeft[index]
@@ -1941,37 +1934,34 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                commsMicHit = selectedDeck == 5 && circleHit(270, 285, 46);
-                assistantMicHit = selectedDeck == 6 && circleHit(220, 286, 49);
-                assistantCancelHit = selectedDeck == 6 && circleHit(384, 286, 40);
-                assistantClearHit = selectedDeck == 6 && circleHit(548, 286, 40);
-                if (selectedDeck == 6 && !assistantState.choices.empty()) {
+                commsMicHit = selectedDeck == Deck::Comms && circleHit(270, 285, 46);
+                assistantMicHit = selectedDeck == Deck::Ask && circleHit(220, 286, 49);
+                assistantCancelHit = selectedDeck == Deck::Ask && circleHit(384, 286, 40);
+                assistantClearHit = selectedDeck == Deck::Ask && circleHit(548, 286, 40);
+                if (selectedDeck == Deck::Ask && !assistantState.choices.empty()) {
                     assistantMicHit = interfayce::assistant_panel::Choice(0).Contains(x, y);
                     assistantCancelHit = assistantState.choices.size() > 1 && interfayce::assistant_panel::Choice(1).Contains(x, y);
                     assistantClearHit = assistantState.choices.size() > 2 && interfayce::assistant_panel::Choice(2).Contains(x, y);
                 }
-                assistantStopHit = selectedDeck == 6 && x >= 35 && x <= 125 && y >= 260 && y <= 320;
-                assistantSwitchHit = selectedDeck == 6 && x >= 635 && x <= 730 && y >= 260 && y <= 320;
-                ttsVolumeDownHit = selectedDeck == 4 && circleHit(176, 300, 49);
-                ttsMuteHit = selectedDeck == 4 && circleHit(384, 300, 49);
-                ttsVolumeUpHit = selectedDeck == 4 && circleHit(592, 300, 49);
-                broadcastGainDownHit = selectedDeck == 4 && circleHit(540, 220, 36);
-                broadcastGainUpHit = selectedDeck == 4 && circleHit(650, 220, 36);
-                songAnnounceHit = selectedDeck == 4 && circleHit(590, 132, 35);
-                desktopSettingsHit = selectedDeck == 4 && circleHit(690, 132, 37);
-                shutdownButtonHit = selectedDeck == 4 && circleHit(704, 300, 41);
-                rigFullResetHit = slimeAvailable && selectedDeck == 3 && circleHit(118, 274, 36);
-                rigMountResetHit = slimeAvailable && selectedDeck == 3 && circleHit(650, 274, 36);
-                if (selectedDeck == 1 && desktopPanel.showSurfaceList) {
+                assistantStopHit = selectedDeck == Deck::Ask && x >= 35 && x <= 125 && y >= 260 && y <= 320;
+                assistantSwitchHit = selectedDeck == Deck::Ask && x >= 635 && x <= 730 && y >= 260 && y <= 320;
+                ttsVolumeDownHit = selectedDeck == Deck::Settings && circleHit(176, 300, 49);
+                ttsMuteHit = selectedDeck == Deck::Settings && circleHit(384, 300, 49);
+                ttsVolumeUpHit = selectedDeck == Deck::Settings && circleHit(592, 300, 49);
+                broadcastGainDownHit = selectedDeck == Deck::Settings && circleHit(540, 220, 36);
+                broadcastGainUpHit = selectedDeck == Deck::Settings && circleHit(650, 220, 36);
+                songAnnounceHit = selectedDeck == Deck::Settings && circleHit(590, 132, 35);
+                desktopSettingsHit = selectedDeck == Deck::Settings && circleHit(690, 132, 37);
+                shutdownButtonHit = selectedDeck == Deck::Settings && circleHit(704, 300, 41);
+                rigFullResetHit = slimeAvailable && selectedDeck == Deck::Rig && circleHit(118, 274, 36);
+                rigMountResetHit = slimeAvailable && selectedDeck == Deck::Rig && circleHit(650, 274, 36);
+                if (selectedDeck == Deck::Desk && desktopPanel.showSurfaceList) {
                     desktopListBackHit = x >= 36.0F && x <= 92.0F && y >= 102.0F && y <= 154.0F;
                     desktopBringAllHit = !desktopPanel.surfaces.empty() && circleHit(684, 128, 31);
                     if (y >= 166.0F && y < 352.0F) {
                         const auto row = static_cast<size_t>((y - 166.0F) / 62.0F);
                         const auto item = desktopPanel.firstSurface + row;
                         if (item < desktopPanel.surfaces.size() && row < 3) {
-                            if (desktopPanel.surfaces[item].privateEligible && x >= 58 && x <= 400
-                                && y >= 166.0F + row * 62.0F + 27
-                                && y <= 166.0F + row * 62.0F + 50) desktopPrivateIndex = item;
                             const float rowCenterY = 166.0F + static_cast<float>(row) * 62.0F + 25.0F;
                             if (circleHit(450, rowCenterY, 23)
                                 && desktopPanel.surfaces[item].reusable) desktopReuseIndex = item;
@@ -1981,7 +1971,7 @@ int main(int argc, char** argv) {
                         }
                     }
                 } else {
-                    if (selectedDeck == 1 && y >= 132.0F && y <= 200.0F) {
+                    if (selectedDeck == Deck::Desk && y >= 132.0F && y <= 200.0F) {
                         constexpr std::array<float, 3> favoriteLeft{70, 304, 538};
                         for (size_t index = 0; index < favoriteLeft.size(); ++index) {
                             if (!desktopFavorites[index].label.empty()
@@ -1996,19 +1986,16 @@ int main(int argc, char** argv) {
                     const auto newX = x - 150.0F;
                     const auto keyboardX = x - 384.0F;
                     const auto listX = x - 618.0F;
-                    desktopNewSurfaceHit = selectedDeck == 1
+                    desktopNewSurfaceHit = selectedDeck == Deck::Desk
                         && newX * newX + deskY * deskY <= 48.0F * 48.0F;
-                    desktopKeyboardSpawnHit = selectedDeck == 1
+                    desktopKeyboardSpawnHit = selectedDeck == Deck::Desk
                         && keyboardX * keyboardX + deskY * deskY <= 48.0F * 48.0F;
-                    desktopSurfaceListHit = selectedDeck == 1
+                    desktopSurfaceListHit = selectedDeck == Deck::Desk
                         && listX * listX + deskY * deskY <= 48.0F * 48.0F;
                 }
             }
         }
-        if (renderer.SetStatusHover(statusHover) && !rawPanel
-            && renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(), rigLine, rigSlots, mountReady, desktopPanel)) {
-            const auto texture = renderer.Texture(); vr::VROverlay()->SetOverlayTexture(wristOverlay, &texture);
-        }
+        if (renderer.SetStatusHover(statusHover)) panelDirty = true;
         if (rightPointerRay && !(panelHitFound && !ttsSettings.wristRight)) {
             vr::VROverlayIntersectionParams_t rightRay{};
             rightRay.eOrigin = vr::TrackingUniverseStanding;
@@ -2067,14 +2054,13 @@ int main(int argc, char** argv) {
         else if (leftDesktopSurfaceHit) highlightedSurface = leftDesktopSurfaceHit->id;
         else highlightedSurface = desktopFrameHit ? desktopFrameHit : leftDesktopFrameHit;
         desktopSurfaces.SetHoveredFrame(highlightedSurface);
-        const bool panelActionable = (panelHitFound && panelY <= 82.0F)
+        const bool panelActionable = (panelHitFound && panelY <= interfayce::panel::HeaderBottom)
             || restoreButtonHit || dragModeHit || rigFullResetHit
             || (rigMountResetHit && mountReady)
             || desktopNewSurfaceHit || desktopKeyboardSpawnHit || desktopSurfaceListHit
             || desktopFavoriteHit || desktopListBackHit || desktopBringAllHit
             || desktopBringIndex.has_value() || desktopLockIndex.has_value()
             || desktopReuseIndex.has_value() || desktopCloseIndex.has_value()
-            || desktopPrivateIndex.has_value()
             || musicMicHit || musicBroadcastHit || musicBroadcastSourceHit || musicProviderHit
             || musicPreviousHit || musicToggleHit || musicNextHit
             || commsMicHit || commsClearHit || commsShortcutHit.has_value()
@@ -2196,11 +2182,7 @@ int main(int argc, char** argv) {
             const auto feedbackHaptic = ttsSettings.wristRight ? leftHapticAction : rightHapticAction;
             vr::VRInput()->TriggerHapticVibrationAction(feedbackHaptic, 0.0F, 0.025F, 105.0F,
                 ttsSettings.hapticStrength * 0.65F, vr::k_ulInvalidInputValueHandle);
-            if (!rawPanel && renderer.Initialize(system, selectedDeck, musicLine,
-                    musicArtPath.wstring(), rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-            }
+            panelDirty = true;
         }
         const auto sendDesktopPointer = [&](const interfayce::DesktopSurfaceHit& hit,
                                              interfayce::DesktopPointerEvent event) {
@@ -2263,17 +2245,11 @@ int main(int argc, char** argv) {
             renderer.SetCommsStatus(
                 commsState.status, commsState.transcript, commsState.active);
             nextCommsPoll = std::chrono::steady_clock::now();
-            if (renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                    rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-            }
+            panelDirty = true;
         }
-        if (wristUiClick.bChanged && wristUiClick.bState && panelHitFound && panelY <= 82.0F) {
-            const int requestedDeck = panelX < 135.0F ? 0 : panelX < 249.0F ? 5
-                : panelX < 363.0F ? 6 : panelX < 477.0F ? 1
-                : panelX < 591.0F ? 2 : panelX < 705.0F ? 3 : 4;
-            if (requestedDeck == 0) {
+        if (wristUiClick.bChanged && wristUiClick.bState && panelHitFound && panelY <= interfayce::panel::HeaderBottom) {
+            const auto requestedDeck = interfayce::panel::HeaderDeck(panelX);
+            if (requestedDeck == Deck::Music) {
                 musicAvailable = (IsProcessRunning(L"Spotify.exe") || IsProcessRunning(L"YouTube Music.exe"));
                 if (musicAvailable) {
                     if (musicLine.empty() || musicLine == L"Open your music player") {
@@ -2284,39 +2260,35 @@ int main(int argc, char** argv) {
                     musicLine = L"Open your music player";
                 }
             }
-            if (requestedDeck == 1) {
+            if (requestedDeck == Deck::Desk) {
                 desktopPanel.showSurfaceList = false;
                 desktopPanel.surfaces = desktopSurfaces.Summaries();
                 nextDesktopFavoritePoll = std::chrono::steady_clock::now();
                 desktopLine = DesktopSurfaceLine(desktopPanel.surfaces.size());
             }
-            if (requestedDeck == 3) {
+            if (requestedDeck == Deck::Rig) {
                 rigLine = ReadControllerBatteryLine(system);
             }
-            if (requestedDeck == 4) {
+            if (requestedDeck == Deck::Settings) {
                 nextRuntimeSettingsPoll = std::chrono::steady_clock::now();
                 renderer.SetSongAnnounceEnabled(ttsSettings.songAnnounceEnabled);
                 renderer.SetTtsSettings(ttsSettings.volumePercent, ttsSettings.muted);
                 renderer.SetBroadcastGainDb(
                     static_cast<int>(std::lround(ttsSettings.broadcastGainDb)));
             }
-            if (requestedDeck == 5) {
+            if (requestedDeck == Deck::Comms) {
                 nextCommsPoll = std::chrono::steady_clock::now();
                 nextCommsShortcutPoll = std::chrono::steady_clock::now();
             }
-            if (requestedDeck == 6) nextAssistantPoll = std::chrono::steady_clock::now();
-            if (requestedDeck != selectedDeck && renderer.Initialize(
-                    system, requestedDeck, requestedDeck == 1 ? desktopLine : musicLine,
-                    requestedDeck == 0 && !musicAvailable ? L"" : musicArtPath.wstring(),
-                    rigLine, rigSlots, mountReady, desktopPanel)) {
+            if (requestedDeck == Deck::Ask) nextAssistantPoll = std::chrono::steady_clock::now();
+            if (requestedDeck != selectedDeck) {
                 selectedDeck = requestedDeck;
-                desktopSurfaces.SetDeckVisible(selectedDeck == 1);
-                if (selectedDeck != 1) {
+                desktopSurfaces.SetDeckVisible(selectedDeck == Deck::Desk);
+                if (selectedDeck != Deck::Desk) {
                     vr::VROverlay()->HideOverlay(cursorOverlay);
                     vr::VROverlay()->HideOverlay(leftCursorOverlay);
                 }
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
+                panelDirty = true;
             }
         } else if (wristUiClick.bChanged && wristUiClick.bState && musicProviderHit) {
             // Stop outgoing audio before dispatch; never automatically resume it.
@@ -2329,11 +2301,7 @@ int main(int argc, char** argv) {
             musicProviderChange = std::async(std::launch::async, [target] {
                 return LocalHttpRequest("POST", "/music/provider/" + target, std::chrono::seconds(2));
             });
-            if (renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                    rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto texture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &texture);
-            }
+            panelDirty = true;
         } else if (wristUiClick.bChanged && wristUiClick.bState
                    && musicBroadcastSourceHit) {
             initialBroadcastSourcePending = false;
@@ -2345,11 +2313,7 @@ int main(int argc, char** argv) {
             broadcast.SetSource(nextSource);
             renderer.SetMusicBroadcastSource(static_cast<int>(nextSource));
             renderer.SetMusicBroadcastState(false, broadcast.StatusText());
-            if (renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                    rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-            }
+            panelDirty = true;
         } else if (wristUiClick.bChanged && wristUiClick.bState && musicBroadcastHit) {
             initialBroadcastSourcePending = false;
             if (broadcast.Enabled()) {
@@ -2368,11 +2332,7 @@ int main(int argc, char** argv) {
                 renderer.SetMusicBroadcastState(
                     broadcast.Enabled(), broadcast.StatusText());
             }
-            if (renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                    rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-            }
+            panelDirty = true;
         } else if (wristUiClick.bChanged && wristUiClick.bState && musicMicHit) {
             if (!musicVoiceCommand.valid() && !musicMicActions.Busy() && !musicProviderChange.valid() && !musicProviderSwitchPending) {
                 if (!voiceServiceAvailable) {
@@ -2391,14 +2351,10 @@ int main(int argc, char** argv) {
                                 [captureToken = *token] { return RequestMusicVoiceCommand(captureToken); });
                             if (musicMicReleased) stopMusicMic();
                         } else renderer.SetMusicVoiceStatus(L"VOICE BUSY / UNAVAILABLE", false);
-                        serviceUiDirty = true;
+                        panelDirty = true;
                     });
                 }
-                if (renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                        rigLine, rigSlots, mountReady, desktopPanel)) {
-                    const auto updatedTexture = renderer.Texture();
-                    vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-                }
+                panelDirty = true;
             }
         } else if (wristUiClick.bChanged && wristUiClick.bState && commsShortcutHit) {
             const auto path = "/comms/shortcut/" + std::to_string(*commsShortcutHit);
@@ -2406,11 +2362,7 @@ int main(int argc, char** argv) {
             renderer.SetCommsStatus(
                 commsState.status, commsState.transcript, commsState.active);
             nextCommsPoll = std::chrono::steady_clock::now();
-            if (renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                    rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-            }
+            panelDirty = true;
         } else if (wristUiClick.bChanged && wristUiClick.bState && commsMicHit) {
             if (!voiceServiceAvailable) {
                 LaunchVoiceService(directory, projectRoot);
@@ -2422,11 +2374,7 @@ int main(int argc, char** argv) {
             renderer.SetCommsStatus(
                 commsState.status, commsState.transcript, commsState.active);
             nextCommsPoll = std::chrono::steady_clock::now();
-            if (renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                    rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-            }
+            panelDirty = true;
         } else if (wristUiClick.bChanged && wristUiClick.bState && commsClearHit) {
             if (!voiceServiceAvailable) {
                 LaunchVoiceService(directory, projectRoot);
@@ -2437,11 +2385,7 @@ int main(int argc, char** argv) {
             renderer.SetCommsStatus(
                 commsState.status, commsState.transcript, commsState.active);
             nextCommsPoll = std::chrono::steady_clock::now();
-            if (renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                    rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-            }
+            panelDirty = true;
         } else if (wristUiClick.bChanged && wristUiClick.bState
                    && (assistantMicHit || assistantCancelHit || assistantClearHit || assistantSwitchHit || assistantStopHit)) {
             if (!voiceServiceAvailable) {
@@ -2478,7 +2422,7 @@ int main(int argc, char** argv) {
                     }
                     renderer.SetAssistantStatus(assistantState.status, assistantState.transcript,
                         assistantState.response, assistantState.active);
-                    serviceUiDirty = true;
+                    panelDirty = true;
                 });
             } else if (assistantCancelHit) {
                 queueAssistantControl("/assistant/cancel");
@@ -2489,11 +2433,7 @@ int main(int argc, char** argv) {
             renderer.SetAssistantStatus(assistantState.status, assistantState.transcript,
                 assistantState.response, assistantState.active);
             nextAssistantPoll = std::chrono::steady_clock::now();
-            if (renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                    rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-            }
+            panelDirty = true;
         } else if (wristUiClick.bChanged && wristUiClick.bState
                    && songAnnounceHit) {
             discardSettingsPoll = settingsPoll.valid();
@@ -2502,11 +2442,7 @@ int main(int argc, char** argv) {
                     if (!changed) return;
                     ttsSettings = *changed;
                     renderer.SetSongAnnounceEnabled(ttsSettings.songAnnounceEnabled);
-                    if (renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                            rigLine, rigSlots, mountReady, desktopPanel)) {
-                        const auto updatedTexture = renderer.Texture();
-                        vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-                    }
+                    panelDirty = true;
                     nextRuntimeSettingsPoll = std::chrono::steady_clock::now();
             });
         } else if (wristUiClick.bChanged && wristUiClick.bState
@@ -2531,11 +2467,7 @@ int main(int argc, char** argv) {
                     }
                     renderer.SetMusicBroadcastState(
                         broadcast.Enabled(), broadcast.StatusText());
-                    if (renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                            rigLine, rigSlots, mountReady, desktopPanel)) {
-                        const auto updatedTexture = renderer.Texture();
-                        vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-                    }
+                    panelDirty = true;
                     nextRuntimeSettingsPoll = std::chrono::steady_clock::now();
             });
         } else if (wristUiClick.bChanged && wristUiClick.bState
@@ -2549,11 +2481,7 @@ int main(int argc, char** argv) {
                     if (!changed) return;
                     ttsSettings = *changed;
                     renderer.SetTtsSettings(ttsSettings.volumePercent, ttsSettings.muted);
-                    if (renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                            rigLine, rigSlots, mountReady, desktopPanel)) {
-                        const auto updatedTexture = renderer.Texture();
-                        vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-                    }
+                    panelDirty = true;
                     nextRuntimeSettingsPoll = std::chrono::steady_clock::now();
             });
         } else if (wristUiClick.bChanged && wristUiClick.bState && desktopInputBlockHit) {
@@ -2568,11 +2496,7 @@ int main(int argc, char** argv) {
             shutdownHoldStarted = std::chrono::steady_clock::now();
             shutdownHoldSegment = 1;
             renderer.SetShutdownHoldProgress(1.0F / 12.0F);
-            if (renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                    rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-            }
+            panelDirty = true;
         } else if (wristUiClick.bChanged && wristUiClick.bState
                    && (musicPreviousHit || musicToggleHit || musicNextHit)) {
             const std::string operation = musicPreviousHit ? "previous" : musicToggleHit ? "toggle" : "next";
@@ -2582,7 +2506,7 @@ int main(int argc, char** argv) {
                 nextMusicPoll = std::chrono::steady_clock::now();
                 if (!result) {
                     renderer.SetMusicVoiceStatus(L"PLAYER DID NOT RESPOND", false);
-                    serviceUiDirty = true;
+                    panelDirty = true;
                 }
             });
         } else if (wristUiClick.bChanged && wristUiClick.bState && desktopFavoriteHit) {
@@ -2603,11 +2527,7 @@ int main(int argc, char** argv) {
                 }
                 desktopPanel.surfaces = desktopSurfaces.Summaries();
                 desktopLine = DesktopSurfaceLine(desktopPanel.surfaces.size());
-                if (renderer.Initialize(system, selectedDeck, desktopLine, musicArtPath.wstring(),
-                        rigLine, rigSlots, mountReady, desktopPanel)) {
-                    const auto updatedTexture = renderer.Texture();
-                    vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-                }
+                panelDirty = true;
             }
         } else if (wristUiClick.bChanged && wristUiClick.bState && desktopNewSurfaceHit) {
             const auto sources = desktopSourceManager.EnumerateSources();
@@ -2617,11 +2537,7 @@ int main(int argc, char** argv) {
                 desktopLine = DesktopSurfaceLine(desktopPanel.surfaces.size());
                 std::cout << "Desktop picker surface " << surfaceId << " spawned with "
                           << sources.size() << " eligible sources\n";
-                if (renderer.Initialize(system, selectedDeck, desktopLine, musicArtPath.wstring(),
-                        rigLine, rigSlots, mountReady, desktopPanel)) {
-                    const auto updatedTexture = renderer.Texture();
-                    vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-                }
+                panelDirty = true;
             } else {
                 std::cerr << "Could not spawn desktop picker surface\n";
             }
@@ -2631,11 +2547,7 @@ int main(int argc, char** argv) {
                 desktopPanel.surfaces = desktopSurfaces.Summaries();
                 desktopLine = DesktopSurfaceLine(desktopPanel.surfaces.size());
                 std::cout << "Keyboard surface " << keyboardId << " is available.\n";
-                if (renderer.Initialize(system, selectedDeck, desktopLine, musicArtPath.wstring(),
-                        rigLine, rigSlots, mountReady, desktopPanel)) {
-                    const auto updatedTexture = renderer.Texture();
-                    vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-                }
+                panelDirty = true;
             } else {
                 std::cerr << "Could not spawn keyboard surface\n";
             }
@@ -2643,36 +2555,16 @@ int main(int argc, char** argv) {
             desktopPanel.showSurfaceList = true;
             desktopPanel.firstSurface = 0;
             desktopPanel.surfaces = desktopSurfaces.Summaries();
-            if (renderer.Initialize(system, selectedDeck, desktopLine, musicArtPath.wstring(),
-                    rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-            }
+            panelDirty = true;
         } else if (wristUiClick.bChanged && wristUiClick.bState && desktopListBackHit) {
             desktopPanel.showSurfaceList = false;
-            if (renderer.Initialize(system, selectedDeck, desktopLine, musicArtPath.wstring(),
-                    rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-            }
-        } else if (wristUiClick.bChanged && wristUiClick.bState && desktopPrivateIndex) {
-            desktopSurfaces.TogglePrivate(desktopPanel.surfaces[*desktopPrivateIndex].id, desktopLine);
-            desktopPanel.surfaces = desktopSurfaces.Summaries();
-            if (renderer.Initialize(system, selectedDeck, desktopLine, musicArtPath.wstring(),
-                    rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-            }
+            panelDirty = true;
         } else if (wristUiClick.bChanged && wristUiClick.bState && desktopBringAllHit) {
             desktopSurfaces.BringAllToMe();
         } else if (wristUiClick.bChanged && wristUiClick.bState && desktopLockIndex) {
             desktopSurfaces.ToggleLocked(desktopPanel.surfaces[*desktopLockIndex].id);
             desktopPanel.surfaces = desktopSurfaces.Summaries();
-            if (renderer.Initialize(system, selectedDeck, desktopLine, musicArtPath.wstring(),
-                    rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-            }
+            panelDirty = true;
         } else if (wristUiClick.bChanged && wristUiClick.bState && desktopBringIndex) {
             desktopSurfaces.BringToMe(desktopPanel.surfaces[*desktopBringIndex].id);
         } else if (wristUiClick.bChanged && wristUiClick.bState && desktopReuseIndex) {
@@ -2681,20 +2573,12 @@ int main(int argc, char** argv) {
                 desktopPanel.surfaces[*desktopReuseIndex].id, sources);
             desktopPanel.surfaces = desktopSurfaces.Summaries();
             desktopLine = DesktopSurfaceLine(desktopPanel.surfaces.size());
-            if (renderer.Initialize(system, selectedDeck, desktopLine, musicArtPath.wstring(),
-                    rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-            }
+            panelDirty = true;
         } else if (wristUiClick.bChanged && wristUiClick.bState && desktopCloseIndex) {
             desktopSurfaces.Close(desktopPanel.surfaces[*desktopCloseIndex].id);
             desktopPanel.surfaces = desktopSurfaces.Summaries();
             desktopLine = DesktopSurfaceLine(desktopPanel.surfaces.size());
-            if (renderer.Initialize(system, selectedDeck, desktopLine, musicArtPath.wstring(),
-                    rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-            }
+            panelDirty = true;
         } else if (wristUiClick.bChanged && wristUiClick.bState && dragModeHit) {
             discardSettingsPoll = settingsPoll.valid();
             settingActions.Submit([path = std::string("/settings/playspace/acceleration/toggle")] { return ChangeTtsSetting(path); },
@@ -2703,23 +2587,15 @@ int main(int argc, char** argv) {
                     ttsSettings = *changed;
                     dragAcceleration.Reset();
                     renderer.SetDragAccelerated(ttsSettings.dragAccelerated);
-                    if (renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                            rigLine, rigSlots, mountReady, desktopPanel)) {
-                        const auto texture = renderer.Texture();
-                        vr::VROverlay()->SetOverlayTexture(wristOverlay, &texture);
-                    }
+                    panelDirty = true;
                     nextRuntimeSettingsPoll = std::chrono::steady_clock::now();
             });
-        } else if (wristUiClick.bChanged && wristUiClick.bState && restoreButtonHit && selectedDeck == 2) {
+        } else if (wristUiClick.bChanged && wristUiClick.bState && restoreButtonHit && selectedDeck == Deck::Space) {
             restoreHoldActive = true;
             restoreHoldStarted = std::chrono::steady_clock::now();
             restoreHoldSegment = 1;
             renderer.SetPlayspaceHoldProgress(1.0F / 12.0F);
-            if (renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                    rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-            }
+            panelDirty = true;
         } else if (wristUiClick.bChanged && wristUiClick.bState && (rigFullResetHit || (rigMountResetHit && mountReady))) {
             rigResetHoldActive = true;
             rigResetHoldCompleted = false;
@@ -2729,11 +2605,7 @@ int main(int argc, char** argv) {
             renderer.SetRigHoldProgress(
                 rigFullResetHit ? 1.0F / 12.0F : 0.0F,
                 rigMountResetHit ? 1.0F / 12.0F : 0.0F);
-            if (renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                    rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-            }
+            panelDirty = true;
         }
         desktopPrimaryGesture.Update(interfayce::DesktopGrabHand::Left,
             leftUiClick.bActive && leftUiClick.bState && leftPointerRay.has_value(),
@@ -2756,14 +2628,12 @@ int main(int argc, char** argv) {
         const auto scrollSeconds = (std::min)(
             std::chrono::duration<double>(scrollNow - lastScrollUpdate).count(), 0.05);
         lastScrollUpdate = scrollNow;
-        if (panelHitFound && selectedDeck == 6 && panelY >= 188 && panelY <= 278
+        if (panelHitFound && selectedDeck == Deck::Ask && panelY >= 188 && panelY <= 278
                 && rightSurfaceScroll.bActive && std::abs(rightSurfaceScroll.y) > 0.25F) {
             renderer.ScrollAssistant(-rightSurfaceScroll.y * static_cast<float>(scrollSeconds) * 220.0F);
-            if (renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(), rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto texture = renderer.Texture(); vr::VROverlay()->SetOverlayTexture(wristOverlay, &texture);
-            }
+            panelDirty = true;
         }
-        const bool aimWristList = panelHitFound && selectedDeck == 1 && desktopPanel.showSurfaceList
+        const bool aimWristList = panelHitFound && selectedDeck == Deck::Desk && desktopPanel.showSurfaceList
             && panelX >= 42 && panelX <= 742 && panelY >= 206 && panelY <= 392;
         const int listDirection = aimWristList && rightSurfaceScroll.bActive && !wristUiClick.bState
             ? (rightSurfaceScroll.y > 0.55F ? -1 : rightSurfaceScroll.y < -0.55F ? 1 : 0) : 0;
@@ -2775,10 +2645,7 @@ int main(int argc, char** argv) {
                 static_cast<long long>(previous) + listDirection, 0LL, static_cast<long long>(maximum)));
             nextWristListScroll = scrollNow + std::chrono::milliseconds(listDirection != wristListScrollDirection ? 350 : 150);
             wristListScrollDirection = listDirection;
-            if (previous != desktopPanel.firstSurface && !rawPanel && renderer.Initialize(system, selectedDeck,
-                    musicLine, musicArtPath.wstring(), rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto texture = renderer.Texture(); vr::VROverlay()->SetOverlayTexture(wristOverlay, &texture);
-            }
+            if (previous != desktopPanel.firstSurface) panelDirty = true;
         }
         if (desktopSurfaceHit && desktopSurfaceHit->captured && rightSurfaceScroll.bActive
             && !leftSurfaceGrab.bState && !rightSurfaceGrab.bState && !rightUiClick.bState && !leftUiClick.bState
@@ -2809,12 +2676,7 @@ int main(int argc, char** argv) {
         if (broadcast.Poll()) {
             renderer.SetMusicBroadcastState(
                 broadcast.Enabled(), broadcast.StatusText());
-            if (selectedDeck == 0 && renderer.Initialize(system, selectedDeck,
-                    musicLine, musicArtPath.wstring(), rigLine, rigSlots,
-                    mountReady, desktopPanel)) {
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-            }
+            if (selectedDeck == Deck::Music) panelDirty = true;
         }
         if (musicProviderChange.valid()
             && musicProviderChange.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
@@ -2824,13 +2686,9 @@ int main(int argc, char** argv) {
             renderer.SetMusicProvider(ttsSettings.youtubeMusic, musicProviderSwitchPending);
             renderer.SetMusicVoiceStatus(accepted ? L"VOICE READY" : L"PLAYER SWITCH UNAVAILABLE", false);
             nextRuntimeSettingsPoll = std::chrono::steady_clock::now();
-            if (selectedDeck == 0 && renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                    rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto texture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &texture);
-            }
+            if (selectedDeck == Deck::Music) panelDirty = true;
         }
-        if (selectedDeck == 0) {
+        if (selectedDeck == Deck::Music) {
             const auto musicNow = std::chrono::steady_clock::now();
             if (musicVoiceCommand.valid()
                 && musicVoiceCommand.wait_for(std::chrono::milliseconds(0))
@@ -2840,11 +2698,7 @@ int main(int argc, char** argv) {
                 std::wcout << L"music voice response: " << response << L'\n';
                 renderer.SetMusicVoiceStatus(VoiceStatusFromResponse(response), false);
                 nextMusicPoll = musicNow;
-                if (renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                        rigLine, rigSlots, mountReady, desktopPanel)) {
-                    const auto updatedTexture = renderer.Texture();
-                    vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-                }
+                panelDirty = true;
             }
             if (musicPoll.valid()
                 && musicPoll.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
@@ -2855,18 +2709,13 @@ int main(int argc, char** argv) {
                     const bool trackChanged = updatedMusic.line != musicLine;
                     bool artChanged = false;
                     if (updatedMusic.artwork) {
-                        artChanged = artworkCache.Update(*updatedMusic.artwork);
-                    } else if (trackChanged) {
-                        artChanged = artworkCache.Update({});
+                        artChanged = artworkCache.Update(*updatedMusic.artwork, updatedMusic.artRevision);
                     }
                     if (trackChanged || updatedMusic.playing != musicPlaying || artChanged) {
                         musicLine = updatedMusic.line;
                         musicPlaying = updatedMusic.playing;
                         renderer.SetMusicPlaying(musicPlaying);
-                        renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                            rigLine, rigSlots, mountReady, desktopPanel);
-                        const auto updatedTexture = renderer.Texture();
-                        vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
+                        panelDirty = true;
                     }
                 }
             }
@@ -2878,21 +2727,19 @@ int main(int argc, char** argv) {
                     renderer.SetMusicPlaying(false);
                     nextMusicPoll = musicNow + std::chrono::seconds(2);
                     const std::wstring unavailable = L"Open your music player";
-                    if (musicLine != unavailable && renderer.Initialize(system, selectedDeck,
-                            unavailable, L"", rigLine, rigSlots, mountReady, desktopPanel)) {
+                    if (musicLine != unavailable) {
                         musicLine = unavailable;
-                        const auto updatedTexture = renderer.Texture();
-                        vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
+                        panelDirty = true;
                     }
                 } else {
                     musicAvailable = true;
                     musicPollYoutube = ttsSettings.youtubeMusic;
                     musicPoll = std::async(std::launch::async,
-                        [projectRoot] { return ReadMusicNowPlaying(projectRoot); });
+                        [revision = artworkCache.Revision()] { return ReadMusicNowPlaying(revision); });
                 }
             }
         }
-        if (selectedDeck == 5 && !commsActions.Busy() && !commsPoll.valid() && std::chrono::steady_clock::now() >= nextCommsPoll) {
+        if (selectedDeck == Deck::Comms && !commsActions.Busy() && !commsPoll.valid() && std::chrono::steady_clock::now() >= nextCommsPoll) {
             commsPoll = std::async(std::launch::async, [] { return RequestCommsState("GET", "/comms/status"); });
         }
         if (commsPoll.valid() && commsPoll.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
@@ -2905,15 +2752,11 @@ int main(int argc, char** argv) {
                     commsState = *current;
                     renderer.SetCommsStatus(
                         commsState.status, commsState.transcript, commsState.active);
-                    if (renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                            rigLine, rigSlots, mountReady, desktopPanel)) {
-                        const auto updatedTexture = renderer.Texture();
-                        vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-                    }
+                    panelDirty = true;
                 }
             }
         }
-        if (selectedDeck == 5 && !shortcutPoll.valid() && std::chrono::steady_clock::now() >= nextCommsShortcutPoll) {
+        if (selectedDeck == Deck::Comms && !shortcutPoll.valid() && std::chrono::steady_clock::now() >= nextCommsShortcutPoll) {
             shortcutPoll = std::async(std::launch::async, RequestCommsShortcutLabels);
         }
         if (shortcutPoll.valid() && shortcutPoll.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
@@ -2921,11 +2764,7 @@ int main(int argc, char** argv) {
             if (const auto labels = shortcutPoll.get(); labels && *labels != commsShortcuts) {
                 commsShortcuts = *labels;
                 renderer.SetCommsShortcuts(commsShortcuts);
-                if (renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                        rigLine, rigSlots, mountReady, desktopPanel)) {
-                    const auto updatedTexture = renderer.Texture();
-                    vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-                }
+                panelDirty = true;
             }
         }
         if (assistantCommand.valid()
@@ -2937,13 +2776,9 @@ int main(int argc, char** argv) {
             renderer.SetAssistantChoices(assistantState.choices, assistantState.canDictate, assistantState.decisionToken);
             renderer.SetAssistantStatus(assistantState.status, assistantState.transcript,
                 assistantState.response, assistantState.active);
-            if (selectedDeck == 6 && renderer.Initialize(system, selectedDeck, musicLine,
-                    musicArtPath.wstring(), rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-            }
+            if (selectedDeck == Deck::Ask) panelDirty = true;
         }
-        if (selectedDeck == 6 && !assistantPoll.valid()
+        if (selectedDeck == Deck::Ask && !assistantPoll.valid()
             && std::chrono::steady_clock::now() >= nextAssistantPoll) {
             nextAssistantPoll = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
             assistantPoll = std::async(std::launch::async, [] { return RequestAssistantState("GET", "/assistant/status"); });
@@ -2959,12 +2794,7 @@ int main(int argc, char** argv) {
                     renderer.SetAssistantChoices(assistantState.choices, assistantState.canDictate, assistantState.decisionToken);
             renderer.SetAssistantStatus(assistantState.status, assistantState.transcript,
                         assistantState.response, assistantState.active);
-                    if (renderer.Initialize(system, selectedDeck, musicLine,
-                            musicArtPath.wstring(), rigLine, rigSlots,
-                            mountReady, desktopPanel)) {
-                        const auto updatedTexture = renderer.Texture();
-                        vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-                    }
+                    panelDirty = true;
                 }
             }
         }
@@ -2996,13 +2826,9 @@ int main(int argc, char** argv) {
         if (favoriteCaptureChanged) {
             desktopPanel.surfaces = desktopSurfaces.Summaries();
             desktopLine = DesktopSurfaceLine(desktopPanel.surfaces.size());
-            if (selectedDeck == 1 && renderer.Initialize(system, selectedDeck, desktopLine,
-                    musicArtPath.wstring(), rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-            }
+            if (selectedDeck == Deck::Desk) panelDirty = true;
         }
-        if (selectedDeck == 1 && !favoritesPoll.valid() && std::chrono::steady_clock::now() >= nextDesktopFavoritePoll) {
+        if (selectedDeck == Deck::Desk && !favoritesPoll.valid() && std::chrono::steady_clock::now() >= nextDesktopFavoritePoll) {
             favoritesPoll = std::async(std::launch::async, RequestDesktopFavorites);
         }
         if (favoritesPoll.valid() && favoritesPoll.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
@@ -3013,11 +2839,7 @@ int main(int argc, char** argv) {
                 for (size_t index = 0; index < favorites->size(); ++index) {
                     desktopPanel.favorites[index] = (*favorites)[index].label;
                 }
-                if (renderer.Initialize(system, selectedDeck, desktopLine, musicArtPath.wstring(),
-                        rigLine, rigSlots, mountReady, desktopPanel)) {
-                    const auto updatedTexture = renderer.Texture();
-                    vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-                }
+                panelDirty = true;
             }
         }
         if (!settingActions.Busy() && !settingsPoll.valid() && std::chrono::steady_clock::now() >= nextRuntimeSettingsPoll) {
@@ -3071,26 +2893,17 @@ int main(int argc, char** argv) {
                     wristTransform = ConfiguredWristTransform(ttsSettings);
                     wristAttached = attachWristOverlay();
                 }
-                if ((selectedDeck == 4 && wristDisplayChanged) || broadcastSourceChanged
-                    || (selectedDeck == 2 && dragModeChanged)) {
+                if ((selectedDeck == Deck::Settings && wristDisplayChanged) || broadcastSourceChanged
+                    || (selectedDeck == Deck::Space && dragModeChanged)) {
                     renderer.SetTtsSettings(ttsSettings.volumePercent, ttsSettings.muted);
                     renderer.SetSongAnnounceEnabled(ttsSettings.songAnnounceEnabled);
                     renderer.SetBroadcastGainDb(
                         static_cast<int>(std::lround(ttsSettings.broadcastGainDb)));
-                    if (renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                            rigLine, rigSlots, mountReady, desktopPanel)) {
-                        const auto updatedTexture = renderer.Texture();
-                        vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-                    }
+                    panelDirty = true;
                 }
             }
         }
-        if (std::exchange(serviceUiDirty, false)
-            && renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                rigLine, rigSlots, mountReady, desktopPanel)) {
-            const auto texture = renderer.Texture();
-            vr::VROverlay()->SetOverlayTexture(wristOverlay, &texture);
-        }
+
         const auto batteryNow = std::chrono::steady_clock::now();
         bool cetraChanged = false;
         if (cetraBatteryPoll.valid()
@@ -3137,6 +2950,7 @@ int main(int argc, char** argv) {
             const auto updated = slimeBatteryPoll.get();
             const bool healthy = slimeReachable && updated.received;
             batteryStateChanged = batteryStateChanged || slimeAvailable != healthy;
+            if (slimeAvailable != healthy) panelDirty = true;
             slimeAvailable = healthy;
             renderer.SetSlimeAvailable(slimeAvailable);
             if (healthy) {
@@ -3200,13 +3014,8 @@ int main(int argc, char** argv) {
                 });
             }
         }
-        if ((batteryHeaderChanged || (cetraChanged && (selectedDeck == 0 || selectedDeck == 3))
-             || (batteryStateChanged && selectedDeck == 3))
-            && renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                rigLine, rigSlots, mountReady, desktopPanel)) {
-            const auto updatedTexture = renderer.Texture();
-            vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-        }
+        if ((batteryHeaderChanged || (cetraChanged && (selectedDeck == Deck::Music || selectedDeck == Deck::Rig))
+             || (batteryStateChanged && selectedDeck == Deck::Rig))) panelDirty = true;
         if (wristUiClick.bChanged && !wristUiClick.bState && restoreHoldActive) {
             const auto heldFor = std::chrono::steady_clock::now() - restoreHoldStarted;
             if (restoreButtonHit && heldFor >= std::chrono::milliseconds(750)) {
@@ -3214,22 +3023,14 @@ int main(int argc, char** argv) {
                 previewOffset = {};
                 playspaceAdjusted = false;
                 renderer.SetPlayspaceAdjusted(false);
-                if (selectedDeck == 2 && renderer.Initialize(system, selectedDeck, musicLine,
-                        musicArtPath.wstring(), rigLine, rigSlots, mountReady, desktopPanel)) {
-                    const auto updatedTexture = renderer.Texture();
-                    vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-                }
+                if (selectedDeck == Deck::Space) panelDirty = true;
             } else {
                 std::cout << "wrist restore cancelled: hold for 0.75 seconds\n";
             }
             restoreHoldActive = false;
             restoreHoldSegment = 0;
             renderer.SetPlayspaceHoldProgress(0.0F);
-            if (selectedDeck == 2 && renderer.Initialize(system, selectedDeck, musicLine,
-                    musicArtPath.wstring(), rigLine, rigSlots, mountReady, desktopPanel)) {
-                const auto updatedTexture = renderer.Texture();
-                vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-            }
+            if (selectedDeck == Deck::Space) panelDirty = true;
         }
         if (restoreHoldActive && wristUiClick.bState && restoreButtonHit) {
             const auto elapsed = std::chrono::steady_clock::now() - restoreHoldStarted;
@@ -3240,11 +3041,7 @@ int main(int argc, char** argv) {
             if (segment != restoreHoldSegment) {
                 restoreHoldSegment = segment;
                 renderer.SetPlayspaceHoldProgress(progress);
-                if (selectedDeck == 2 && renderer.Initialize(system, selectedDeck, musicLine,
-                        musicArtPath.wstring(), rigLine, rigSlots, mountReady, desktopPanel)) {
-                    const auto updatedTexture = renderer.Texture();
-                    vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-                }
+                if (selectedDeck == Deck::Space) panelDirty = true;
             }
         }
         if (shutdownHoldActive) {
@@ -3255,11 +3052,7 @@ int main(int argc, char** argv) {
                 shutdownHoldActive = false;
                 shutdownHoldSegment = 0;
                 renderer.SetShutdownHoldProgress(0.0F);
-                if (selectedDeck == 4 && renderer.Initialize(system, selectedDeck, musicLine,
-                        musicArtPath.wstring(), rigLine, rigSlots, mountReady, desktopPanel)) {
-                    const auto updatedTexture = renderer.Texture();
-                    vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-                }
+                if (selectedDeck == Deck::Settings) panelDirty = true;
             } else if (elapsed >= requiredHold) {
                 renderer.SetShutdownHoldProgress(1.0F);
                 running = false;
@@ -3270,11 +3063,7 @@ int main(int argc, char** argv) {
                 if (segment != shutdownHoldSegment) {
                     shutdownHoldSegment = segment;
                     renderer.SetShutdownHoldProgress(progress);
-                    if (selectedDeck == 4 && renderer.Initialize(system, selectedDeck, musicLine,
-                            musicArtPath.wstring(), rigLine, rigSlots, mountReady, desktopPanel)) {
-                        const auto updatedTexture = renderer.Texture();
-                        vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-                    }
+                    if (selectedDeck == Deck::Settings) panelDirty = true;
                 }
             }
         }
@@ -3289,22 +3078,14 @@ int main(int argc, char** argv) {
                 rigResetHoldSegment = 0;
                 rigResetKind = nullptr;
                 renderer.SetRigHoldProgress(0.0F, 0.0F);
-                if (selectedDeck == 3 && renderer.Initialize(system, selectedDeck, musicLine,
-                        musicArtPath.wstring(), rigLine, rigSlots, mountReady, desktopPanel)) {
-                    const auto updatedTexture = renderer.Texture();
-                    vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-                }
+                if (selectedDeck == Deck::Rig) panelDirty = true;
             } else if (!rigResetHoldCompleted && elapsed >= std::chrono::seconds(1)) {
                 rigResetHoldCompleted = true;
                 renderer.SetRigHoldProgress(fullReset ? 1.0F : 0.0F, fullReset ? 0.0F : 1.0F);
                 LaunchSlimeReset(projectRoot, rigResetKind);
                 std::cout << "SlimeVR " << (fullReset ? "full" : "mounting")
                           << " reset requested\n";
-                if (renderer.Initialize(system, selectedDeck, musicLine, musicArtPath.wstring(),
-                        rigLine, rigSlots, mountReady, desktopPanel)) {
-                    const auto updatedTexture = renderer.Texture();
-                    vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-                }
+                panelDirty = true;
             } else if (!rigResetHoldCompleted) {
                 const float progress = std::chrono::duration<float>(elapsed).count();
                 const int segment = (std::min)(12,
@@ -3313,11 +3094,7 @@ int main(int argc, char** argv) {
                     rigResetHoldSegment = segment;
                     renderer.SetRigHoldProgress(
                         fullReset ? progress : 0.0F, fullReset ? 0.0F : progress);
-                    if (renderer.Initialize(system, selectedDeck, musicLine,
-                            musicArtPath.wstring(), rigLine, rigSlots, mountReady, desktopPanel)) {
-                        const auto updatedTexture = renderer.Texture();
-                        vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-                    }
+                    panelDirty = true;
                 }
             }
         }
@@ -3404,11 +3181,7 @@ int main(int argc, char** argv) {
             if (adjustedNow != playspaceAdjusted) {
                 playspaceAdjusted = adjustedNow;
                 renderer.SetPlayspaceAdjusted(playspaceAdjusted);
-                if (selectedDeck == 2 && renderer.Initialize(system, selectedDeck, musicLine,
-                        musicArtPath.wstring(), rigLine, rigSlots, mountReady, desktopPanel)) {
-                    const auto updatedTexture = renderer.Texture();
-                    vr::VROverlay()->SetOverlayTexture(wristOverlay, &updatedTexture);
-                }
+                if (selectedDeck == Deck::Space) panelDirty = true;
             }
             if ((temporaryDrag || sessionDrag) && (temporaryBaseline || sessionBaseline)) {
                 // This is a configurable tracking-fault guard, not a fixed
@@ -3445,6 +3218,15 @@ int main(int argc, char** argv) {
             if (event.eventType == vr::VREvent_Quit) {
                 running = false;
             }
+        }
+        if (!rawPanel && panelDirty && std::chrono::steady_clock::now() >= nextRenderAttempt) {
+            const auto& title = selectedDeck == Deck::Desk ? desktopLine : musicLine;
+            const auto art = musicAvailable ? musicArtPath.wstring() : L"";
+            if (renderer.Initialize(system, selectedDeck, title, art, rigLine, rigSlots, mountReady, desktopPanel)) {
+                const auto texture = renderer.Texture();
+                panelDirty = vr::VROverlay()->SetOverlayTexture(wristOverlay, &texture) != vr::VROverlayError_None;
+            }
+            if (panelDirty) nextRenderAttempt = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
         }
         desktopSurfaces.Update();
         std::this_thread::sleep_for(std::chrono::milliseconds(10));

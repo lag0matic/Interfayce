@@ -11,7 +11,7 @@ from interfayce.voice_service import VoiceRuntime
 def runtime(tmp_path, monkeypatch):
     monkeypatch.setenv("INTERFAYCE_SETTINGS_PATH", str(tmp_path / "settings.json"))
     runtime = VoiceRuntime.__new__(VoiceRuntime)
-    runtime.command_lock = threading.Lock()
+    runtime._music_turn = threading.Lock()
     return runtime
 
 
@@ -31,7 +31,7 @@ def test_repeated_selection_is_idempotent(runtime):
 
 def test_active_voice_command_blocks_switch_without_changing_settings(runtime):
     original = save_settings(AppSettings())
-    with runtime.command_lock:
+    with runtime._music_turn:
         assert runtime.select_music_provider("youtube") is None
     assert load_settings() == original
 
@@ -40,5 +40,5 @@ def test_bad_selection_releases_lock_and_preserves_settings(runtime):
     before = save_settings(AppSettings())
     with pytest.raises(ValueError):
         runtime.select_music_provider("chrome")
-    assert not runtime.command_lock.locked()
+    assert not runtime._music_turn.locked()
     assert asdict(load_settings()) == asdict(before)

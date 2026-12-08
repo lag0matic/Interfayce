@@ -57,17 +57,6 @@ add_executable(InterfayceOverlay
 add_library(interfayce_battery_estimator STATIC
     src/battery_estimator.cpp
 )
-add_library(interfayce_private_windows STATIC src/private_window_manager.cpp)
-target_compile_features(interfayce_private_windows PUBLIC cxx_std_20)
-target_include_directories(interfayce_private_windows PUBLIC src)
-target_link_libraries(interfayce_private_windows PUBLIC shell32 ole32 user32 advapi32 dwmapi setupapi)
-add_executable(InterfayceWindowRecovery WIN32 src/window_recovery_main.cpp)
-target_link_libraries(InterfayceWindowRecovery PRIVATE interfayce_private_windows)
-add_executable(InterfaycePrivateWindowTests tests/private_window_tests.cpp)
-target_include_directories(InterfaycePrivateWindowTests PRIVATE src)
-target_compile_features(InterfaycePrivateWindowTests PRIVATE cxx_std_20)
-target_link_libraries(InterfaycePrivateWindowTests PRIVATE shell32 ole32 user32 advapi32 dwmapi setupapi)
-target_link_libraries(InterfayceOverlay PRIVATE interfayce_private_windows)
 target_compile_features(interfayce_battery_estimator PRIVATE cxx_std_20)
 target_include_directories(interfayce_battery_estimator PUBLIC src)
 target_compile_features(InterfayceOverlay PRIVATE cxx_std_20)
@@ -103,6 +92,7 @@ target_link_options(InterfayceOverlay PRIVATE /ENTRY:mainCRTStartup)
 
 add_library(interfayce_process_audio STATIC
     src/process_loopback_capture.cpp
+    src/audio_endpoint_renderer.cpp
 )
 target_compile_features(interfayce_process_audio PRIVATE cxx_std_20)
 target_link_libraries(interfayce_process_audio PUBLIC mmdevapi)
@@ -110,13 +100,12 @@ target_link_libraries(interfayce_process_audio PUBLIC mmdevapi)
 add_executable(InterfayceAudioEngine
     "${CMAKE_BINARY_DIR}/interfayce.rc"
     src/audio_engine_main.cpp
-    src/audio_endpoint_renderer.cpp
 )
 target_compile_features(InterfayceAudioEngine PRIVATE cxx_std_20)
 target_link_libraries(InterfayceAudioEngine PRIVATE interfayce_process_audio)
 
 set(INTERFAYCE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
-foreach(target InterfayceOverlay InterfayceAudioEngine InterfayceWindowRecovery InterfaycePrivateWindowTests)
+foreach(target InterfayceOverlay InterfayceAudioEngine)
     foreach(config DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
         set_target_properties(${target} PROPERTIES
             "RUNTIME_OUTPUT_DIRECTORY_${config}" "${INTERFAYCE_OUTPUT_DIRECTORY}"
@@ -181,3 +170,17 @@ target_link_libraries(InterfayceCetraBatteryTests PRIVATE interfayce_cetra_batte
 
 target_sources(InterfaycePanelPreview PRIVATE src/performance_monitor.cpp)
 target_link_libraries(InterfaycePanelPreview PRIVATE interfayce_cetra_battery)
+
+enable_testing()
+add_executable(InterfayceBroadcastBufferTests tests/broadcast_buffer_tests.cpp)
+target_include_directories(InterfayceBroadcastBufferTests PRIVATE src)
+option(INTERFAYCE_DESKTOP_TESTS "Run tests requiring an interactive Windows desktop" OFF)
+foreach(suite AssistantLayout ArtworkCache AsyncActions BatteryEstimator BroadcastBuffer CetraBattery
+        DesktopClick DesktopInputBlocking DesktopPrimaryGesture DragAcceleration KeyboardDictation
+        DesktopCoordinates DesktopInput)
+    set(target Interfayce${suite}Tests)
+    target_compile_options(${target} PRIVATE /UNDEBUG)
+    if(INTERFAYCE_DESKTOP_TESTS OR NOT suite MATCHES "^(DesktopCoordinates|DesktopInput)$")
+        add_test(NAME ${suite} COMMAND ${target})
+    endif()
+endforeach()

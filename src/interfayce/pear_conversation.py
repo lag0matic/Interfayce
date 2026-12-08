@@ -4,16 +4,23 @@ import json
 from .music_choices import offered_indices, ordinal_choice, question
 from .speech_delivery import delivery_guidance
 from .llm_client import OpenAiCompatibleClient
-from .music_llm import LlmMusicResult
+from .music_llm import LlmMusicResult, validate_music_intent
 from .pear_music import PearApi, PearError
 
 PROMPT = """Control the user's YouTube Music player. Return one JSON action:
 {"tool":"search","query":"short search query"}
 {"tool":"select","index":0}
 {"tool":"offer","indices":[0,1]}
-{"tool":"control","command":"pause|resume|next|previous|restart|volume_set","value":50}
+{"tool":"control","command":"pause|resume|next|previous|restart|volume_set|volume_up|volume_down","value":null}
+{"tool":"volume_status"}
 {"tool":"status"}
 {"tool":"reply","message":"brief spoken clarification"}
+Use status only for questions about the current song. For "what is the current
+volume level?" use volume_status. For "I need you to lower the volume 5%" use
+{"tool":"control","command":"volume_down","value":5}. "Turn it up five" adds
+5 percentage points. "Lower it to 5%" sets an absolute volume of 5. A relative
+adjustment without an amount uses null for the default 10-point step. The app
+reads the current volume itself. Execute clear requests without asking for it.
 Use offer to propose alternatives, with real candidate indices in spoken order.
 The application speaks and retains these choices for five minutes. Do not list
 song suggestions through reply. Resolve follow-ups against pending_choices in
@@ -98,17 +105,26 @@ def run_pear_request(transcript, *, context=None, client=None, api=None, choices
                 elif command == "restart":
                     dispatched = True
                     api.request("seek-to", "POST", {"seconds": 0})
-                elif command == "volume_set":
-                    value = action.get("value")
-                    if type(value) is not int or not 0 <= value <= 100:
-                        raise ValueError("Volume must be an integer from zero to 100")
+                elif command in {"volume_set", "volume_up", "volume_down"}:
+                    value = validate_music_intent(action).value
+                    if command != "volume_set":
+                        current, _ = api.volume()
+                        step = value if value is not None else 10
+                        value = max(0, min(100, current + (step if command == "volume_up" else -step)))
+                        if value == current:
+                            return LlmMusicResult(True, f"YouTube Music volume is already at {current}%.")
                     dispatched = True
                     api.request("volume", "POST", {"volume": value})
+                    return LlmMusicResult(True, f"YouTube Music volume set to {value}%.")
                 else:
                     raise ValueError("Unsupported playback command")
                 return LlmMusicResult(True, {"pause": "Music paused.", "resume": "Music resumed.",
                     "next": "Skipped to the next track.", "previous": "Returned to the previous track.",
-                    "restart": "Restarted the track.", "volume_set": "Volume updated."}[command])
+                    "restart": "Restarted the track."}[command])
+            if tool == "volume_status":
+                current, muted = api.volume()
+                suffix = " and muted" if muted else ""
+                return LlmMusicResult(True, f"YouTube Music volume is {current}%{suffix}.")
             if tool == "status":
                 return LlmMusicResult(True, f"{song.get('title', 'No track')}, by {song.get('artist', 'unknown artist')}.")
             if tool == "reply" and isinstance(action.get("message"), str) and action["message"].strip():

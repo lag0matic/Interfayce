@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "broadcast_controller.h"
+#include "broadcast_events.h"
 
 #include <algorithm>
 #include <utility>
@@ -7,8 +8,6 @@
 
 namespace interfayce {
 namespace {
-
-constexpr wchar_t kBroadcastStopEventName[] = L"Local\\InterfayceBroadcastStop";
 
 std::wstring WindowsError(const wchar_t* prefix) {
     const DWORD code = GetLastError();
@@ -37,6 +36,7 @@ BroadcastController::BroadcastController(std::filesystem::path enginePath)
 BroadcastController::~BroadcastController() {
     Stop();
     if (stopEvent_ != nullptr) CloseHandle(stopEvent_);
+    if (readyEvent_ != nullptr) CloseHandle(readyEvent_);
 }
 
 bool BroadcastController::Start(std::wstring& error) {
@@ -48,9 +48,10 @@ bool BroadcastController::Start(std::wstring& error) {
         return false;
     }
     if (stopEvent_ == nullptr) {
-        stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, kBroadcastStopEventName);
+        stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, kBroadcastStopEvent);
     }
-    if (stopEvent_ == nullptr || !ResetEvent(stopEvent_)) {
+    if (!readyEvent_) readyEvent_ = CreateEventW(nullptr, TRUE, FALSE, kBroadcastReadyEvent);
+    if (!stopEvent_ || !readyEvent_ || !ResetEvent(stopEvent_) || !ResetEvent(readyEvent_)) {
         error = WindowsError(L"Could not prepare the broadcast stop signal");
         SetState(BroadcastState::Faulted, L"BROADCAST FAILED");
         return false;
@@ -98,7 +99,6 @@ bool BroadcastController::Start(std::wstring& error) {
     }
     ResumeThread(process.hThread);
     CloseHandle(process.hThread);
-    startedAt_ = std::chrono::steady_clock::now();
     SetState(BroadcastState::Starting,
         source_ == BroadcastSource::Chrome ? L"CHROME STARTING" : source_ == BroadcastSource::YouTubeMusic ? L"YOUTUBE STARTING" : L"SPOTIFY STARTING");
     return true;
@@ -123,10 +123,14 @@ bool BroadcastController::Poll() {
         SetState(BroadcastState::Faulted, L"BROADCAST FAILED");
         return true;
     }
-    if (state_ == BroadcastState::Starting
-        && std::chrono::steady_clock::now() - startedAt_ >= std::chrono::milliseconds(350)) {
+    const bool ready = WaitForSingleObject(readyEvent_, 0) == WAIT_OBJECT_0;
+    if (ready && state_ == BroadcastState::Starting) {
         SetState(BroadcastState::Active,
             source_ == BroadcastSource::Chrome ? L"CHROME LIVE" : source_ == BroadcastSource::YouTubeMusic ? L"YOUTUBE LIVE" : L"SPOTIFY LIVE");
+        return true;
+    }
+    if (!ready && state_ == BroadcastState::Active) {
+        SetState(BroadcastState::Starting, L"BROADCAST RECONNECTING");
         return true;
     }
     return false;

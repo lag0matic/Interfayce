@@ -72,11 +72,26 @@ class ServiceHealth:
             remote = isinstance(provider, RemoteSttTranscriber)
             if remote:
                 try:
-                    check_json(provider.health_endpoint, provider._headers())
-                    return "good", "Remote speech recognition reachable"
+                    report = check_json(provider.health_endpoint, provider._headers())
+                    models = report.get("models")
+                    if not isinstance(models, dict):
+                        return "unknown", "Server reachable; model readiness unavailable"
+                    selected = dict.fromkeys((provider.model, report.get("streaming_model") or provider.model))
+                    cold = []
+                    for name in selected:
+                        model = models.get(name)
+                        if not isinstance(model, dict) or model.get("error"):
+                            break
+                        if not model.get("loaded"):
+                            cold.append(name)
+                    else:
+                        if cold:
+                            return "unknown", f"{', '.join(cold)} not loaded yet"
+                        return "good", "Selected speech models ready"
                 except Exception:
-                    if provider.fallback is None:
-                        return "offline", "Remote unavailable; no local fallback"
+                    pass
+                if provider.fallback is None:
+                    return "offline", "Remote recognition unavailable; no local fallback"
             if not self._local_ready:
                 local = provider.fallback if remote else provider
                 local.warm()

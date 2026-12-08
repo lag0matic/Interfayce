@@ -516,7 +516,6 @@ vr::Texture_t DesktopPickerTexture::Texture() const {
 }
 
 bool DesktopSurfaceRegistry::Initialize(vr::IVRSystem* system, ID3D11Device* device) {
-    RecoverPrivateWindows();
     system_ = system;
     device_ = device;
     return system_ != nullptr && device_ != nullptr;
@@ -1016,10 +1015,6 @@ bool DesktopSurfaceRegistry::SendPointerEvent(const DesktopSurfaceHit& hit,
         [&hit](const auto& surface) { return surface.id == hit.id; });
     if (found == surfaces_.end() || !found->capture || !found->assignedSource
         || *found->assignedSource >= found->sources.size()) return false;
-    if (found->privateMode) {
-        const auto window = found->sources[*found->assignedSource].window;
-        if (!privateWindows_.Contains(window) || !privateWindows_.AllowInput(window)) return false;
-    }
     if (event == DesktopPointerEvent::PrimaryDown
         || event == DesktopPointerEvent::SecondaryDown) {
         RememberFocusedSurface(found->id);
@@ -1102,10 +1097,6 @@ bool DesktopSurfaceRegistry::SendScrollEvent(const DesktopSurfaceHit& hit,
         [&hit](const auto& surface) { return surface.id == hit.id; });
     if (found == surfaces_.end() || !found->capture || !found->assignedSource
         || *found->assignedSource >= found->sources.size()) return false;
-    if (found->privateMode) {
-        const auto window = found->sources[*found->assignedSource].window;
-        if (!privateWindows_.Contains(window) || !privateWindows_.AllowInput(window)) return false;
-    }
     const auto point = DesktopPointForHit(found->sources[*found->assignedSource], hit.u, hit.v);
     if (!point) return false;
     const auto& source = found->sources[*found->assignedSource];
@@ -1140,8 +1131,6 @@ bool DesktopSurfaceRegistry::ActivateKeyboardHit(const KeyboardSurfaceHit& hit) 
         if (target == surfaces_.end() || !target->capture || !target->assignedSource
             || *target->assignedSource >= target->sources.size()) return false;
         const auto& source = target->sources[*target->assignedSource];
-        if (target->privateMode && (!privateWindows_.Contains(source.window)
-            || !privateWindows_.AllowInput(source.window))) return false;
         if (source.kind == DesktopSource::Kind::Window && source.window != nullptr) {
             PrepareWindowForInput(source.window);
         }
@@ -1297,10 +1286,8 @@ void DesktopSurfaceRegistry::SetDeckVisible(bool visible) {
 }
 
 void DesktopSurfaceRegistry::Update() {
-    privateWindows_.Tick();
     dictation_.Tick();
     const bool voiceChanged = renderedVoiceLabel_ != dictation_.Label();
-    // Parked captures are stopped; private-window recovery still runs above.
     if (!deckVisible_) return;
     renderedVoiceLabel_ = dictation_.Label();
     for (auto& surface : surfaces_) {
@@ -1445,10 +1432,6 @@ bool DesktopSurfaceRegistry::ReturnToPicker(
     const auto found = std::find_if(surfaces_.begin(), surfaces_.end(),
         [id](const auto& surface) { return surface.id == id; });
     if (found == surfaces_.end() || found->keyboard) return false;
-    if (found->privateMode && found->assignedSource) {
-        if (!privateWindows_.Return(found->sources[*found->assignedSource].window, false)) return false;
-        found->privateMode = false;
-    }
     // Prepare the replacement before releasing the capture. Allocation failure
     // must leave a usable surface, not a null picker or a stale submitted handle.
     auto picker = std::make_unique<DesktopPickerTexture>();
@@ -1493,8 +1476,6 @@ bool DesktopSurfaceRegistry::Close(uint64_t id) {
     const auto found = std::find_if(surfaces_.begin(), surfaces_.end(),
         [id](const auto& surface) { return surface.id == id; });
     if (found == surfaces_.end()) return false;
-    if (found->privateMode && found->assignedSource
-        && !privateWindows_.Return(found->sources[*found->assignedSource].window, false)) return false;
     for (auto& grab : activeGrabs_) {
         if (grab && grab->id == id) grab.reset();
     }
@@ -1504,31 +1485,6 @@ bool DesktopSurfaceRegistry::Close(uint64_t id) {
     DestroySurfaceOverlays(*found);
     surfaces_.erase(found);
     return true;
-}
-
-bool DesktopSurfaceRegistry::TogglePrivate(uint64_t id, std::wstring& message) {
-    auto found = std::find_if(surfaces_.begin(), surfaces_.end(), [id](const auto& s) { return s.id == id; });
-    if (found == surfaces_.end() || !found->assignedSource) return false;
-    const auto& source = found->sources[*found->assignedSource];
-    if (source.kind != DesktopSource::Kind::Window) return false;
-    if (found->privateMode) {
-        const bool tracked = privateWindows_.Contains(source.window);
-        if (!privateWindows_.Return(source.window, true)) { message = L"Recovery pending; try again"; return false; }
-        if (!tracked && IsWindow(source.window)) ShowWindowAsync(source.window, SW_RESTORE);
-        found->privateMode = false;
-        message = L"Window returned to desktop";
-        return true;
-    }
-    message = L"Could not keep this window in VR";
-    const bool parked = privateWindows_.Park(source.window, message);
-    found->privateMode = parked || privateWindows_.Contains(source.window);
-    return parked;
-}
-
-void DesktopSurfaceRegistry::RecoverPrivate() {
-    privateWindows_.RecoverAll();
-    RecoverPrivateWindows(true);
-    // Keep privateMode set so later input cannot automatically reopen recovered windows.
 }
 
 bool DesktopSurfaceRegistry::BeginGrab(uint64_t id, DesktopGrabHand hand,
@@ -1619,9 +1575,7 @@ std::vector<DesktopSurfaceSummary> DesktopSurfaceRegistry::Summaries() const {
     summaries.reserve(surfaces_.size());
     for (const auto& surface : surfaces_) {
         summaries.push_back({surface.id, surface.label, surface.visible,
-            !surface.keyboard && surface.capture != nullptr, surface.locked,
-            surface.assignedSource && surface.sources[*surface.assignedSource].kind == DesktopSource::Kind::Window,
-            surface.privateMode});
+            !surface.keyboard && surface.capture != nullptr, surface.locked});
     }
     return summaries;
 }
@@ -1635,7 +1589,6 @@ void DesktopSurfaceRegistry::ReleasePointerInput(Surface& surface) {
 void DesktopSurfaceRegistry::Shutdown() {
     dictation_.Shutdown();
     for (auto& surface : surfaces_) ReleasePointerInput(surface);
-    privateWindows_.RecoverAll();
     for (auto& grab : activeGrabs_) grab.reset();
     activeScale_.reset();
     focusedSurfaceId_.reset();

@@ -816,13 +816,13 @@ class SettingsWindow:
         messagebox.showinfo("Interfayce", "Ming API key removed.", parent=self.root)
 
     def _persist(self) -> bool:
-        if not _valid_http_url(self.ming_endpoint.get().strip()):
+        if self.tts_provider.get() == "ming" and not _valid_http_url(self.ming_endpoint.get().strip()):
             messagebox.showerror("Interfayce", "Ming needs a valid HTTP or HTTPS URL.", parent=self.root)
             return False
         tts_endpoint = self.tts_endpoint.get().strip()
         stt_endpoint = self.stt_endpoint.get().strip()
         llm_endpoint = self.llm_endpoint.get().strip()
-        if tts_endpoint and not _valid_http_url(tts_endpoint):
+        if self.tts_provider.get() == "kokoro" and tts_endpoint and not _valid_http_url(tts_endpoint):
             messagebox.showerror("Interfayce", "Kokoro needs a valid HTTP or HTTPS endpoint.", parent=self.root)
             return False
         if stt_endpoint and not valid_remote_stt_endpoint(stt_endpoint):

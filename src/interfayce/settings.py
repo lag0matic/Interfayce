@@ -6,8 +6,10 @@ those through Windows credential protection instead.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 import json
+import math
+import uuid
 import os
 from pathlib import Path
 import re
@@ -22,8 +24,8 @@ MAX_DESKTOP_HISTORY = 8
 
 @dataclass(frozen=True)
 class AppSettings:
-    tts_provider: str = "ming"
-    ming_endpoint: str = "http://thearkive.local:7082/v1"
+    tts_provider: str = "kokoro"
+    ming_endpoint: str = ""
     tts_volume: float = 0.85
     tts_muted: bool = False
     tts_speed: float = 1.0
@@ -146,7 +148,7 @@ def _clamp(settings: AppSettings) -> AppSettings:
         favorites.append((clean_label, clean_executable))
     favorites.extend((("", ""),) * (3 - len(favorites)))
     return AppSettings(
-        tts_provider=settings.tts_provider if settings.tts_provider in {"ming", "kokoro"} else "ming",
+        tts_provider=settings.tts_provider if settings.tts_provider in {"ming", "kokoro"} else AppSettings.tts_provider,
         ming_endpoint=str(settings.ming_endpoint).strip().rstrip("/"),
         tts_volume=max(0.0, min(1.0, float(settings.tts_volume))),
         tts_muted=bool(settings.tts_muted),
@@ -157,7 +159,7 @@ def _clamp(settings: AppSettings) -> AppSettings:
         tts_output=str(settings.tts_output).strip(),
         stt_microphone=str(settings.stt_microphone).strip(),
         stt_endpoint=str(settings.stt_endpoint).strip().rstrip("/"),
-        stt_model=str(settings.stt_model).strip() or "whisper-turbo",
+        stt_model=str(settings.stt_model).strip() or AppSettings.stt_model,
         caption_rollover_seconds=max(3.0, min(15.0, round(float(settings.caption_rollover_seconds)))),
         comms_silence_timeout_seconds=max(
             1.0, min(30.0, float(settings.comms_silence_timeout_seconds))),
@@ -173,7 +175,7 @@ def _clamp(settings: AppSettings) -> AppSettings:
         llm_enabled=bool(settings.llm_enabled),
         llm_endpoint=str(settings.llm_endpoint).strip().rstrip("/"),
         llm_model=str(settings.llm_model).strip(),
-        codex_model=str(settings.codex_model).strip() or "gpt-5.6-luna",
+        codex_model=str(settings.codex_model).strip() or AppSettings.codex_model,
         llm_reasoning_effort=str(settings.llm_reasoning_effort).strip(),
         llm_temperature=max(0.0, min(2.0, float(settings.llm_temperature))),
         comms_shortcuts=tuple(shortcuts),
@@ -188,62 +190,55 @@ def _clamp(settings: AppSettings) -> AppSettings:
     )
 
 
+def _read_document(path: Path) -> dict:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Settings must be a JSON object.")
+    return data
+
+
 def load_settings() -> AppSettings:
     with _LOCK:
-        path = settings_path()
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            return _clamp(AppSettings(
-                tts_provider=data.get("tts_provider", "ming"),
-                ming_endpoint=data.get("ming_endpoint", "http://thearkive.local:7082/v1"),
-                tts_volume=data.get("tts_volume", 0.85),
-                tts_muted=data.get("tts_muted", False),
-                tts_speed=data.get("tts_speed", 1.0),
-                tts_endpoint=data.get("tts_endpoint", ""),
-                tts_model=data.get("tts_model", ""),
-                tts_voice=data.get("tts_voice", ""),
-                tts_output=data.get("tts_output", ""),
-                stt_microphone=data.get("stt_microphone", ""),
-                stt_endpoint=data.get("stt_endpoint", ""),
-                stt_model=data.get("stt_model", "whisper-turbo"),
-                caption_rollover_seconds=data.get("caption_rollover_seconds", 7.0),
-                comms_silence_timeout_seconds=data.get("comms_silence_timeout_seconds", 3.0),
-                haptic_strength=data.get("haptic_strength", 0.22),
-                broadcast_gain_db=data.get("broadcast_gain_db", 12.0),
-                playspace_travel_limit_meters=data.get(
-                    "playspace_travel_limit_meters", 10.0),
-                playspace_accelerated=data.get("playspace_accelerated", False),
-                playspace_max_boost=data.get("playspace_max_boost", 4.0),
-                spotify_client_id=data.get("spotify_client_id", ""),
-                music_provider=data.get("music_provider", "spotify"),
-                song_announce_enabled=data.get("song_announce_enabled", True),
-                llm_enabled=data.get("llm_enabled", False),
-                llm_endpoint=data.get("llm_endpoint", ""),
-                llm_model=data.get("llm_model", ""),
-                codex_model=data.get("codex_model", "gpt-5.6-luna"),
-                llm_reasoning_effort=data.get("llm_reasoning_effort", ""),
-                llm_temperature=data.get("llm_temperature", 0.65),
-                comms_shortcuts=tuple(tuple(item) for item in
-                    data.get("comms_shortcuts", DEFAULT_COMMS_SHORTCUTS)),
-                desktop_favorites=tuple(tuple(item) for item in
-                    data.get("desktop_favorites", DEFAULT_DESKTOP_FAVORITES)),
-                wrist_hand=data.get("wrist_hand", "left"),
-                wrist_offset_x=data.get("wrist_offset_x", 0.0),
-                wrist_offset_y=data.get("wrist_offset_y", 0.0),
-                wrist_offset_z=data.get("wrist_offset_z", 0.0),
-                wrist_pitch=data.get("wrist_pitch", 0.0),
-                wrist_yaw=data.get("wrist_yaw", 0.0),
-                wrist_roll=data.get("wrist_roll", 0.0),
-            ))
-        except (FileNotFoundError, OSError, TypeError, ValueError, json.JSONDecodeError):
+            data = _read_document(settings_path())
+        except (OSError, ValueError):
             return AppSettings()
+    values = {}
+    for field in fields(AppSettings):
+        value = data.get(field.name)
+        if isinstance(field.default, float):
+            try:
+                number = float(value)
+            except (ValueError, TypeError, OverflowError):
+                continue
+            if math.isfinite(number) and not isinstance(value, bool):
+                values[field.name] = number
+        elif isinstance(field.default, tuple):
+            if isinstance(value, list):
+                values[field.name] = tuple(
+                    item if isinstance(item, list) and len(item) == 2
+                    and all(isinstance(part, str) for part in item) else ("", "")
+                    for item in value[:len(field.default)]
+                )
+        elif isinstance(value, type(field.default)):
+            values[field.name] = value
+    return _clamp(AppSettings(**values))
 
 
 @transactional
 def save_settings(settings: AppSettings) -> AppSettings:
     cleaned = _clamp(settings)
     with _LOCK:
-        _STORE.write_json(settings_path(), asdict(cleaned))
+        path = settings_path()
+        try:
+            _read_document(path)
+        except FileNotFoundError:
+            pass
+        except ValueError:
+            # Keep the original bytes, including undecodable text, for recovery.
+            backup = path.with_name(f"{path.name}.{uuid.uuid4().hex}.damaged")
+            backup.write_bytes(path.read_bytes())
+        _STORE.write_json(path, asdict(cleaned))
     return cleaned
 
 

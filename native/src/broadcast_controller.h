@@ -50,7 +50,7 @@ private:
     HANDLE stopEvent_{};
     BroadcastState state_{BroadcastState::Off};
     std::wstring status_{L"BROADCAST OFF"};
-    std::chrono::steady_clock::time_point startedAt_{};
+    HANDLE readyEvent_{};
     float gainDb_{12.0F};
     BroadcastSource source_{BroadcastSource::Spotify};
 };

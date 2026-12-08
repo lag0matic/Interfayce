@@ -48,6 +48,7 @@ class VoiceIntentTests(unittest.TestCase):
     def test_music_hold_to_talk_uses_release_event_and_releases_command_lock(self):
         runtime = object.__new__(VoiceRuntime)
         runtime.command_lock = threading.Lock()
+        runtime._music_turn = threading.Lock()
         runtime.transcriber = Mock()
         runtime.transcriber.transcribe.side_effect = RuntimeError("test transcription failure")
         stop = threading.Event()

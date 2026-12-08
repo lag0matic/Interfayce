@@ -1,6 +1,7 @@
 param(
     [switch]$SkipNativeBuild,
-    [switch]$SkipProtocolRefresh
+    [switch]$SkipProtocolRefresh,
+    [string]$NativeBuildDirectory
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,6 +10,14 @@ $outRoot = Join-Path $PSScriptRoot "out"
 $stage = Join-Path $outRoot "stage"
 $cache = Join-Path $PSScriptRoot ".cache"
 $work = Join-Path $PSScriptRoot ".work"
+# Regular packaging owns a separate build tree. Preserve the developer-build
+# shortcut for callers explicitly supplying previously built binaries.
+if (-not $NativeBuildDirectory) {
+    $NativeBuildDirectory = if ($SkipNativeBuild) { Join-Path $projectRoot "native/build" }
+                            else { Join-Path $cache "native-build" }
+}
+$nativeBuild = [IO.Path]::GetFullPath($NativeBuildDirectory)
+$nativeBin = Join-Path $nativeBuild "bin"
 $protocolRoot = Join-Path $cache "solarxr-protocol"
 $protocolCommit = "7a5e15c28bb7a0a15b722a93077a7abf8d97a845"
 $legacyProtocolRoot = Join-Path $cache "solarxr-protocol-legacy"
@@ -38,12 +47,9 @@ try {
         }
     }
     if (-not $SkipNativeBuild) {
-        if (Get-Process InterfayceOverlay -ErrorAction SilentlyContinue) {
-            & "native\build\bin\InterfayceOverlay.exe" --shutdown
-            Start-Sleep -Seconds 2
-        }
-        cmake -S native -B native\build
-        cmake --build native\build --config Release
+        cmake -S native -B $nativeBuild
+        if ($LASTEXITCODE -ne 0) { throw "Native configuration failed." }
+        cmake --build $nativeBuild --config Release --target InterfayceOverlay InterfayceAudioEngine
         if ($LASTEXITCODE -ne 0) { throw "Native Release build failed." }
     }
 
@@ -97,12 +103,11 @@ try {
     }
 
     Reset-GeneratedDirectory $stage
-    Copy-Item native\build\bin\InterfayceOverlay.exe $stage
-    Copy-Item native\build\bin\InterfayceAudioEngine.exe $stage
-    Copy-Item native\build\bin\InterfayceWindowRecovery.exe $stage
-    Copy-Item native\build\bin\openvr_api.dll $stage
-    Copy-Item native\build\bin\interfayce.vrmanifest $stage
-    Copy-Item native\build\bin\assets $stage -Recurse
+    Copy-Item -LiteralPath (Join-Path $nativeBin "InterfayceOverlay.exe") -Destination $stage
+    Copy-Item -LiteralPath (Join-Path $nativeBin "InterfayceAudioEngine.exe") -Destination $stage
+    Copy-Item -LiteralPath (Join-Path $nativeBin "openvr_api.dll") -Destination $stage
+    Copy-Item -LiteralPath (Join-Path $nativeBin "interfayce.vrmanifest") -Destination $stage
+    Copy-Item -LiteralPath (Join-Path $nativeBin "assets") -Destination $stage -Recurse
     Copy-Item (Join-Path $work "dist\InterfayceService") (Join-Path $stage "service") -Recurse
     New-Item -ItemType Directory -Path (Join-Path $stage "tools") -Force | Out-Null
     Copy-Item tools\slimevr_probe.cjs,tools\slimevr_reset.cjs,tools\slimevr_protocol.cjs,tools\slimevr_connection.cjs (Join-Path $stage "tools")

@@ -53,7 +53,11 @@ public:
     void SetBroadcastGainDb(int gainDb);
     void SetShutdownHoldProgress(float progress);
     void SetRigHoldProgress(float resetProgress, float mountProgress);
-    void SetServiceStatus(const std::wstring& wire) { serviceStatus_ = wire; }
+    bool SetServiceStatus(const std::wstring& wire) {
+        if (serviceStatus_ == wire) return false;
+        serviceStatus_ = wire;
+        return true;
+    }
     bool SetStatusHover(int index) { if (statusHover_ == index) return false; statusHover_ = index; return true; }
     void SetPerformance(const std::array<std::wstring, 4>& text) { performanceText_ = text; }
     void SetClockText(const std::wstring& text);

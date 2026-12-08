@@ -36,7 +36,6 @@ Interfayce is developed with substantial AI assistance. Lag0Matic supplies the o
 - Configure three application favorites; unused slots are filled by a bounded, deduplicated recent-app history.
 - Desk surfaces hide when leaving the Desk panel and return when it is selected again.
 - Scroll the wrist window list with the thumbstick while pointing at its rows.
-- Keep captured windows in VR on an optional virtual monitor, with minimized recovery.
 - Mixed-DPI input mapping supports applications on monitors with different scaling.
 - Closing an overlay surface does **not** close its underlying application.
 
@@ -62,9 +61,9 @@ Basic transport and track status use the Windows media session and do not requir
 ### ASK assistant
 
 - Conversational, spoken questions and TTS answers from the wrist.
-- Uses the configured OpenAI-compatible LLM endpoint.
-- Deterministic tools for calculations, time, and weather.
-- Optional current-information research through the Brave Search API.
+- Defaults to Codex using your ChatGPT sign-in and resumes its dedicated conversation. Choose the Codex model in desktop Settings > ASK.
+- The alternate API backend provides tools for calculations, time, and weather.
+- Optional Brave Search research for the alternate API backend.
 - Concise citations and visible status feedback when web research is used.
 
 ### SlimeVR and playspace tools
@@ -100,8 +99,8 @@ Basic transport and track status use the Windows media session and do not requir
 | Pear Desktop / YouTube Music | Optional YouTube Music playback, with API Server enabled |
 | VB-CABLE | Broadcasting selected app audio into VRChat |
 | Kokoro or compatible TTS server | Spoken assistant responses and warnings |
-| OpenAI-compatible LLM provider | Natural-language Spotify control and ASK |
-| Brave Search API | Current web research in ASK |
+| OpenAI-compatible LLM provider | Conversational music control and the alternate ASK backend |
+| Brave Search API | Web research in the alternate ASK backend |
 | Interfayce Remote STT | Optional Faster-Whisper transcription on another PC |
 
 Other controllers, operating systems, tracker systems, and OpenXR-only runtimes are not currently supported targets.
@@ -178,6 +177,10 @@ mixes. Search selections are grounded in actual playable results. Playlist,
 album, liked-song, shuffle, and radio parity with Spotify is not implemented.
 Pear's queue is preserved; unconfirmed mutations are never retried automatically.
 
+For YouTube Music, “lower the volume by 5%” subtracts five percentage points
+from the player's current level. “Set it to 5%” sets an absolute level.
+“What's the current volume?” reads the level and reports whether Pear is muted.
+
 On the Music wrist panel, tap **PLAYER: SPOTIFY/YOUTUBE** to switch providers.
 Controls, voice requests, artwork and announcements follow that selection; the
 choice persists and stays synchronized with desktop Settings. Switching is
@@ -206,9 +209,9 @@ Enter the client ID in Settings and complete the browser login. Interfayce uses 
 
 ### LLM and Brave Search
 
-LLM features are disabled by default. Configure an OpenAI-compatible endpoint, model, and protected API key before enabling them. The same LLM profile serves Music command interpretation and ASK.
+Music command interpretation and the alternate ASK backend share an optional OpenAI-compatible API profile. Enter its endpoint, model, and protected API key to enable it. The default Codex ASK backend uses its own sign-in and model selection.
 
-Brave Search is optional. Without it, ASK can still use its built-in calculation, time, and weather tools, but it cannot perform general current-information research.
+Brave Search is optional. Without it, the alternate ASK backend can still use its built-in calculation, time, and weather tools, but it cannot perform general current-information research.
 
 ### Kokoro TTS
 
@@ -234,6 +237,12 @@ Keep the remote server on a trusted LAN; do not expose its port directly to the 
 4. Adjust broadcast gain in Settings from -24 dB to +24 dB. Negative values reduce the broadcast; 0 dB is the unboosted level.
 
 `CABLE Input` is the playback endpoint used by Interfayce. Broadcast gain changes only the cable feed and does not raise normal Spotify listening volume. No WDK, custom audio driver, test certificate, or Windows test mode is required.
+
+While broadcast is on, the cable receives silence during pauses and fresh audio
+when playback resumes. If the player restarts or the audio stream fails, the
+helper reconnects to the selected app and cable. The wrist shows
+`BROADCAST RECONNECTING` during recovery. Connection changes are recorded in
+`%LOCALAPPDATA%\Interfayce\logs\broadcast.log`. VRChat manages its own mic mute.
 
 ## Controls
 
@@ -293,6 +302,8 @@ Build the installer:
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\build-installer.ps1
 ```
+
+The installer builds its native binaries in `packaging/.cache/native-build`, so you can package during a running session. To package an existing developer build, use `-SkipNativeBuild`. Use `-NativeBuildDirectory` to select another CMake build tree.
 
 The installer is written beneath `packaging\out\installer`.
 
@@ -363,8 +374,8 @@ SPACE panel: tap **DRAG: NORMAL / ACCELERATED** to toggle speed-sensitive draggi
 
 ## Ming spoken replies (1.2.48)
 
-Settings > VOICE selects `ming` (default) or `kokoro`. Ming uses the Cassia
-voice at speed 1.0. Its URL accepts either `http://thearkive.local:7082/v1`
+Settings > VOICE selects `kokoro` (default for new profiles) or `ming`. Ming uses the Cassia
+voice at speed 1.0. Its URL accepts either a configured server base URL ending in `/v1`
 or the full `/v1/audio/speech` URL. Kokoro endpoint, model, voice, and speed
 remain saved separately. Both providers use the existing output, mute, and
 volume controls. Ming's optional API key is stored with Windows DPAPI; the
@@ -381,7 +392,7 @@ ASK can choose subtle voice/performance tags without an extra LLM request.
 Music confirmations remain neutral unless an expressive reply is appropriate.
 Supported delivery tags reach Ming unchanged and are stripped before Kokoro
 synthesis. Existing ASK conversations retain their instructions and receive
-voice-delivery guidance with each new question.
+voice-delivery guidance while Ming is selected.
 
 The wrist TTS light checks Ming's `/health` readiness. Logs record request,
 headers, first PCM, playback start, EOF, byte counts, and underruns; they do not

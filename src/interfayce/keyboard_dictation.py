@@ -19,6 +19,8 @@ class KeyboardDictation:
 
     def start(self):
         with self.lock:
+            if self.session and self.session['state'] in ('LISTENING', 'PROCESSING'):
+                return None
             if not self.command_lock.acquire(blocking=False):
                 return None
             session = dict(token=uuid4().hex, stop=threading.Event(), cancelled=False,
@@ -61,6 +63,7 @@ class KeyboardDictation:
 
     def _run(self, s):
         stream = None
+        mic_held = True
         try:
             try:
                 stream = self.transcriber.start_stream(lambda text: None)
@@ -74,6 +77,8 @@ class KeyboardDictation:
             audio = capture_with_cues(self.capture, s['stop'], max_seconds=30.0,
                                      cue=self.cue, end_async=True,
                                      **({'on_chunk': stream.push} if stream else {}))
+            self.command_lock.release()
+            mic_held = False
             self._set(s, 'PROCESSING')
             if s['cancelled']:
                 return
@@ -98,4 +103,5 @@ class KeyboardDictation:
                 if stream:
                     stream.close()
             finally:
-                self.command_lock.release()
+                if mic_held:
+                    self.command_lock.release()

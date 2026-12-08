@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <cwctype>
+#include <chrono>
+#include <cmath>
 
 namespace interfayce {
 namespace {
@@ -81,6 +83,8 @@ struct AudioEndpointRenderer::State {
     HANDLE sampleReady{};
     UINT32 bufferFrames{};
     bool started{};
+    std::chrono::steady_clock::time_point lastWrite;
+    std::vector<std::int16_t> boosted;
 };
 
 std::vector<RenderEndpointInfo> EnumerateRenderEndpoints() {
@@ -157,45 +161,62 @@ bool AudioEndpointRenderer::Start(const wchar_t* requiredName, std::wstring& err
         Stop();
         return false;
     }
+    state_->lastWrite = std::chrono::steady_clock::now();
     state_->started = true;
     return true;
 }
 
-bool AudioEndpointRenderer::Write(const std::int16_t* stereoSamples,
-        std::uint32_t frames, std::wstring& error) {
-    if (!state_->started || stereoSamples == nullptr || frames == 0) return false;
-    std::uint32_t written = 0;
-    while (written < frames) {
-        UINT32 padding = 0;
-        HRESULT result = state_->audioClient->GetCurrentPadding(&padding);
-        if (FAILED(result)) {
-            error = L"Could not read Interfayce feed capacity: " + HResultText(result);
-            return false;
-        }
-        const UINT32 available = state_->bufferFrames - padding;
-        if (available == 0) {
-            if (WaitForSingleObject(state_->sampleReady, 250) != WAIT_OBJECT_0) {
-                error = L"Timed out waiting for the Interfayce feed.";
-                return false;
-            }
-            continue;
-        }
-        const UINT32 run = std::min<std::uint32_t>(available, frames - written);
-        BYTE* destination = nullptr;
-        result = state_->renderClient->GetBuffer(run, &destination);
-        if (FAILED(result)) {
-            error = L"Could not acquire the Interfayce feed buffer: " + HResultText(result);
-            return false;
-        }
-        CopyMemory(destination, stereoSamples + static_cast<std::size_t>(written) * 2,
-            static_cast<std::size_t>(run) * 2 * sizeof(std::int16_t));
-        result = state_->renderClient->ReleaseBuffer(run, 0);
-        if (FAILED(result)) {
-            error = L"Could not submit frames to the Interfayce feed: " + HResultText(result);
-            return false;
-        }
-        written += run;
+void AudioEndpointRenderer::Enqueue(const std::int16_t* input, std::uint32_t frames,
+        double multiplier) {
+    if (!input) {
+        buffer_.Push(input, frames);
+        return;
     }
+    auto& output = state_->boosted;
+    constexpr double knee = 0.85;
+    constexpr double headroom = 1.0 - knee;
+    output.resize(static_cast<std::size_t>(frames) * 2);
+    for (std::size_t index = 0; index < output.size(); ++index) {
+        double value = static_cast<double>(input[index]) / 32768.0 * multiplier;
+        const double magnitude = std::abs(value);
+        if (magnitude > knee) {
+            const double limited = knee + headroom
+                * (1.0 - std::exp(-(magnitude - knee) / headroom));
+            value = std::copysign(limited, value);
+        }
+        value = std::clamp(value, -1.0, 32767.0 / 32768.0);
+        output[index] = static_cast<std::int16_t>(std::lround(value * 32768.0));
+    }
+    buffer_.Push(output.data(), frames);
+}
+
+HANDLE AudioEndpointRenderer::ReadyEvent() const { return state_->sampleReady; }
+
+bool AudioEndpointRenderer::Pump(std::wstring& error) {
+    UINT32 padding{};
+    HRESULT result = state_->audioClient->GetCurrentPadding(&padding);
+    if (FAILED(result)) {
+        error = L"Reading cable capacity failed: " + HResultText(result);
+        return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (padding >= state_->bufferFrames) {
+        if (now - state_->lastWrite < std::chrono::seconds(2)) return true;
+        error = L"The cable stopped consuming audio.";
+        return false;
+    }
+    const UINT32 frames = state_->bufferFrames - padding;
+    BYTE* data{};
+    result = state_->renderClient->GetBuffer(frames, &data);
+    if (SUCCEEDED(result)) {
+        const auto copied = buffer_.Pop(reinterpret_cast<std::int16_t*>(data), frames);
+        result = state_->renderClient->ReleaseBuffer(frames, copied ? 0 : AUDCLNT_BUFFERFLAGS_SILENT);
+    }
+    if (FAILED(result)) {
+        error = L"Writing to the cable failed: " + HResultText(result);
+        return false;
+    }
+    state_->lastWrite = now;
     return true;
 }
 
@@ -203,6 +224,7 @@ void AudioEndpointRenderer::Stop() {
     if (!state_) return;
     if (state_->started && state_->audioClient) state_->audioClient->Stop();
     state_->started = false;
+    buffer_ = {};
     state_->renderClient.Reset();
     state_->audioClient.Reset();
     if (state_->sampleReady != nullptr) CloseHandle(state_->sampleReady);

@@ -376,9 +376,9 @@ bool OverlayRenderer::Render(int deck, const std::wstring& musicLine, const std:
     };
 
     WIN32_FILE_ATTRIBUTE_DATA artInfo{};
-    const bool artExists = deck == 0 && !musicArtPath.empty()
+    const bool artExists = deck == panel::Deck::Music && !musicArtPath.empty()
         && GetFileAttributesExW(musicArtPath.c_str(), GetFileExInfoStandard, &artInfo);
-    if (deck == 0 && (musicArtPath != albumArtPath_
+    if (deck == panel::Deck::Music && (musicArtPath != albumArtPath_
         || CompareFileTime(&artInfo.ftLastWriteTime, &albumArtWriteTime_) != 0)) {
         albumArt_.Reset();
         albumArtPath_ = musicArtPath;
@@ -416,7 +416,7 @@ bool OverlayRenderer::Render(int deck, const std::wstring& musicLine, const std:
         }
     }
     const auto& albumArt = albumArt_;
-    if (deck == 3 && !rigBodyArt_ && !rigBodyArtPath_.empty()) {
+    if (deck == panel::Deck::Rig && !rigBodyArt_ && !rigBodyArtPath_.empty()) {
         Microsoft::WRL::ComPtr<IWICImagingFactory> wicFactory;
         Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
         Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
@@ -432,7 +432,7 @@ bool OverlayRenderer::Render(int deck, const std::wstring& musicLine, const std:
             d2dContext_->CreateBitmapFromWicBitmap(converter.Get(), nullptr, &rigBodyArt_);
         }
     }
-    if (deck == 2 && !playspaceResetArt_ && !playspaceResetArtPath_.empty()) {
+    if (deck == panel::Deck::Space && !playspaceResetArt_ && !playspaceResetArtPath_.empty()) {
         Microsoft::WRL::ComPtr<IWICImagingFactory> wicFactory;
         Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
         Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
@@ -476,46 +476,38 @@ bool OverlayRenderer::Render(int deck, const std::wstring& musicLine, const std:
     d2dContext_->FillRoundedRectangle(
         D2D1::RoundedRect(D2D1::RectF(16.0F, 16.0F, 752.0F, 82.0F), 10.0F, 10.0F), stripBrush_.Get());
 
-    const std::array<D2D1_RECT_F, 6> tabs{
-        D2D1::RectF(24, 22, 132, 76), D2D1::RectF(138, 22, 246, 76),
-        D2D1::RectF(252, 22, 360, 76), D2D1::RectF(366, 22, 474, 76),
-        D2D1::RectF(480, 22, 588, 76), D2D1::RectF(594, 22, 702, 76)};
-    const std::array<const wchar_t*, 6> tabLabels{
-        L"MUSIC", L"COMMS", L"ASK", L"DESK", L"SPACE", L"RIG"};
-    const std::array<HoloGlyph, 6> tabGlyphs{
-        HoloGlyph::Music, HoloGlyph::Comms, HoloGlyph::Assistant,
-        HoloGlyph::Desktop, HoloGlyph::Playspace, HoloGlyph::Rig};
-    const std::array<int, 6> tabDecks{0, 5, 6, 1, 2, 3};
-    for (size_t index = 0; index < tabs.size(); ++index) {
-        const bool selected = deck == tabDecks[index];
+    for (const auto& tab : panel::Tabs) {
+        const auto& bounds = tab.bounds;
+        const auto rect = D2D1::RectF(bounds.left, bounds.top, bounds.right, bounds.bottom);
+        const bool selected = deck == tab.deck;
         if (selected) {
-            d2dContext_->FillRoundedRectangle(D2D1::RoundedRect(tabs[index], 9, 9), activeFillBrush_.Get());
-            d2dContext_->DrawRoundedRectangle(D2D1::RoundedRect(tabs[index], 9, 9), accentBrush_.Get(), 2.0F);
+            d2dContext_->FillRoundedRectangle(D2D1::RoundedRect(rect, 9, 9), activeFillBrush_.Get());
+            d2dContext_->DrawRoundedRectangle(D2D1::RoundedRect(rect, 9, 9), accentBrush_.Get(), 2.0F);
         } else {
-            d2dContext_->DrawRoundedRectangle(D2D1::RoundedRect(tabs[index], 9, 9),
+            d2dContext_->DrawRoundedRectangle(D2D1::RoundedRect(rect, 9, 9),
                 structureDimBrush_.Get(), 1.0F);
         }
         if (holoGlyphAtlas_) {
-            drawHoloAsset(tabGlyphs[index],
-                D2D1::Point2F(tabs[index].left + 15, (tabs[index].top + tabs[index].bottom) * 0.5F),
+            drawHoloAsset(tab.glyph,
+                D2D1::Point2F(rect.left + 15, (rect.top + rect.bottom) * 0.5F),
                 15, 15, selected);
-            drawText(tabLabels[index], labelFormat_.Get(),
-                D2D1::RectF(tabs[index].left + 31, tabs[index].top + 15,
-                    tabs[index].right - 5, tabs[index].bottom - 6),
+            drawText(tab.label, labelFormat_.Get(),
+                D2D1::RectF(rect.left + 31, rect.top + 15,
+                    rect.right - 5, rect.bottom - 6),
                 selected ? textBrush_.Get() : mutedTextBrush_.Get());
         } else {
-            drawText(tabLabels[index], labelFormat_.Get(),
-                D2D1::RectF(tabs[index].left + 12, tabs[index].top + 15,
-                    tabs[index].right - 8, tabs[index].bottom - 6),
+            drawText(tab.label, labelFormat_.Get(),
+                D2D1::RectF(rect.left + 12, rect.top + 15,
+                    rect.right - 8, rect.bottom - 6),
                 selected ? textBrush_.Get() : mutedTextBrush_.Get());
         }
     }
 
     // Compact orbital gear; it opens settings without spending another text tab.
-    const auto gearBrush = deck == 4 ? accentBrush_.Get() : mutedTextBrush_.Get();
+    const auto gearBrush = deck == panel::Deck::Settings ? accentBrush_.Get() : mutedTextBrush_.Get();
     const auto gearCenter = D2D1::Point2F(730, 49);
     if (holoGlyphAtlas_) {
-        drawHoloAsset(HoloGlyph::Settings, gearCenter, 20, 20, deck == 4);
+        drawHoloAsset(HoloGlyph::Settings, gearCenter, 20, 20, deck == panel::Deck::Settings);
     } else {
     d2dContext_->DrawEllipse(D2D1::Ellipse(gearCenter, 11, 11), gearBrush, 2.5F);
     d2dContext_->DrawEllipse(D2D1::Ellipse(gearCenter, 4, 4), gearBrush, 2.0F);
@@ -530,14 +522,14 @@ bool OverlayRenderer::Render(int deck, const std::wstring& musicLine, const std:
     }
 
     d2dContext_->SetTransform(D2D1::Matrix3x2F::Translation(0, panel::ContentOffset));
-    if (deck == 0) {
+    if (deck == panel::Deck::Music) {
         drawText(musicLine.empty() ? L"No active track" : musicLine,
             titleFormat_.Get(), D2D1::RectF(42.0F, 116.0F,
                 500.0F, 170.0F), textBrush_.Get());
     }
-    if (deck == 0 && albumArt) d2dContext_->DrawBitmap(albumArt.Get(), D2D1::RectF(570.0F, 108.0F, 720.0F, 258.0F));
+    if (deck == panel::Deck::Music && albumArt) d2dContext_->DrawBitmap(albumArt.Get(), D2D1::RectF(570.0F, 108.0F, 720.0F, 258.0F));
     d2dContext_->SetTransform(D2D1::Matrix3x2F::Translation(0, panel::ContentOffset));
-    if (deck == 0) {
+    if (deck == panel::Deck::Music) {
         if (cetraVisible_) {
             drawText(L"CETRA", labelFormat_.Get(), D2D1::RectF(42, 88, 118, 113), mutedTextBrush_.Get());
             const wchar_t* labels[]{L"L", L"R", L"CASE"};
@@ -637,7 +629,7 @@ bool OverlayRenderer::Render(int deck, const std::wstring& musicLine, const std:
             musicVoiceActive_ ? accentBrush_.Get() : mutedTextBrush_.Get());
         drawText(musicBroadcastStatus_, labelFormat_.Get(), D2D1::RectF(450, 350, 606, 374),
             musicBroadcastActive_ ? accentBrush_.Get() : mutedTextBrush_.Get());
-    } else if (deck == 1) {
+    } else if (deck == panel::Deck::Desk) {
         if (desktop.showSurfaceList) {
             const auto bringCenter = D2D1::Point2F(684, 128);
             if (holoGlyphAtlas_) {
@@ -677,11 +669,7 @@ bool OverlayRenderer::Render(int deck, const std::wstring& musicLine, const std:
                 d2dContext_->FillRoundedRectangle(
                     D2D1::RoundedRect(D2D1::RectF(42, top, 722, top + 50), 10, 10), buttonBrush_.Get());
                 drawText(desktop.surfaces[first + index].label, bodyFormat_.Get(),
-                    D2D1::RectF(58, top + 2, 410, top + 27), textBrush_.Get());
-                if (desktop.surfaces[first + index].privateEligible) {
-                    drawText(desktop.surfaces[first + index].privateMode ? L"Return to desktop" : L"Keep in VR",
-                        labelFormat_.Get(), D2D1::RectF(58, top + 27, 400, top + 49), accentBrush_.Get());
-                }
+                    D2D1::RectF(58, top + 12, 410, top + 38), textBrush_.Get());
                 for (float centerX : {450.0F, 520.0F, 590.0F, 674.0F}) {
                     if (!holoGlyphAtlas_) {
                         drawHoloButton(D2D1::Point2F(centerX, top + 25), 21, 21);
@@ -835,7 +823,7 @@ bool OverlayRenderer::Render(int deck, const std::wstring& musicLine, const std:
         drawText(!desktop.blockGameInput ? L"BLOCK GAME INPUT: OFF"
                 : desktop.inputBlockingAvailable ? L"BLOCK GAME INPUT: ON" : L"BLOCK GAME: UNAVAILABLE",
             labelFormat_.Get(), D2D1::RectF(434, 350, 720, 374), blockBrush);
-    } else if (deck == 3) {
+    } else if (deck == panel::Deck::Rig) {
         if (cetraVisible_) {
             drawText(L"CETRA", labelFormat_.Get(), D2D1::RectF(54, 112, 220, 139), mutedTextBrush_.Get());
             const wchar_t* labels[]{L"LEFT", L"RIGHT", L"CASE"};
@@ -1037,7 +1025,7 @@ bool OverlayRenderer::Render(int deck, const std::wstring& musicLine, const std:
         drawRigHoldControl(D2D1::Point2F(650, 274), L'M', HoloGlyph::RigMount,
             rigMountHoldProgress_, mountReady);
         }
-    } else if (deck == 2) {
+    } else if (deck == panel::Deck::Space) {
         const auto stateBrush = playspaceAdjusted_ ? accentBrush_.Get() : structureBrush_.Get();
         const auto resetCenter = D2D1::Point2F(199, 250);
         drawHoloButton(resetCenter, 96, 96, playspaceAdjusted_);
@@ -1073,7 +1061,7 @@ bool OverlayRenderer::Render(int deck, const std::wstring& musicLine, const std:
             dragAccelerated_ ? accentBrush_.Get() : structureBrush_.Get(), 1.5F);
         drawText(dragAccelerated_ ? L"DRAG: ACCELERATED" : L"DRAG: NORMAL", bodyFormat_.Get(),
             D2D1::RectF(mode.left + 12, mode.top + 10, mode.right - 8, mode.bottom), textBrush_.Get());
-    } else if (deck == 5) {
+    } else if (deck == panel::Deck::Comms) {
         const auto stateBrush = commsActive_ ? accentBrush_.Get() : structureBrush_.Get();
         drawText(commsTranscript_.empty() ? L"Voice transcription will appear here"
                 : commsTranscript_, bodyWrapFormat_.Get(), D2D1::RectF(42, 116, 726, 190),
@@ -1136,7 +1124,7 @@ bool OverlayRenderer::Render(int deck, const std::wstring& musicLine, const std:
         d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(49, 355), 5, 5), stateBrush);
         drawText(commsStatus_, labelFormat_.Get(), D2D1::RectF(64, 344, 606, 374),
             commsActive_ ? accentBrush_.Get() : mutedTextBrush_.Get());
-    } else if (deck == 6) {
+    } else if (deck == panel::Deck::Ask) {
         DrawAssistantPanel(drawHoloAsset);
     } else {
         drawText(L"VOICE OUTPUT", labelFormat_.Get(), D2D1::RectF(42, 108, 300, 140),

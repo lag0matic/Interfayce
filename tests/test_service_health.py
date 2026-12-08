@@ -53,3 +53,18 @@ def test_muted_tts_does_not_contact_server():
          patch('interfayce.service_health.check_json') as request:
         assert health.check('TTS') == ('unknown', 'Muted')
         request.assert_not_called()
+
+
+def test_command_and_streaming_model_readiness_share_one_probe():
+    remote = RemoteSttTranscriber("http://127.0.0.1:5010", "commands", fallback=Mock())
+    health = ServiceHealth(remote)
+    report = {"streaming_model": "captions", "models": {
+        "commands": {"loaded": True}, "captions": {"loaded": False}}}
+    with patch("interfayce.service_health.check_json", return_value=report) as request, patch.object(remote, "_headers", return_value={}):
+        assert health.check("STT")[0] == "unknown"
+        report["models"]["captions"]["loaded"] = True
+        assert health.check("STT")[0] == "good"
+        report["models"]["captions"]["error"] = "model failed"
+        assert health.check("STT")[0] == "backup"
+        assert request.call_count == 3
+        remote.fallback.warm.assert_called_once()

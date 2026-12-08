@@ -61,6 +61,28 @@ class AssistantHarnessTests(unittest.TestCase):
         self.assertEqual(len(tts_text("x" * 2_000)), 2_000)
         self.assertEqual(tts_text("[voice:soft] **Hello** [sigh]"), "[voice:soft] Hello [sigh]")
 
+    def test_codex_movie_citations_are_not_spoken(self):
+        answer = ("The latest released movie is 2024's Kingdom of the Planet of the Apes.\n\n"
+                  "There's no confirmed release date yet. "
+                  "\ue200cite\ue202turn4search0\ue202turn4search10\ue201")
+        self.assertEqual(tts_text(answer),
+                         "The latest released movie is 2024's Kingdom of the Planet of the Apes. "
+                         "There's no confirmed release date yet.")
+
+    def test_mixed_citations_preserve_surrounding_speech(self):
+        self.assertEqual(tts_text(
+            "[voice:neutral] **First** \ue200cite\ue202turn1search0\ue201. "
+            "Second [S2], and third \ue200cite\ue202turn2search1\ue201!"),
+            "[voice:neutral] First. Second, and third!")
+
+    def test_codex_cleanup_does_not_modify_display_answer(self):
+        answer = "A movie answer. \ue200cite\ue202turn4search0\ue201"
+        with patch.object(_Assistant, 'ask', return_value=AssistantResult(
+                True, answer, AssistantState.RESPONDING, ())):
+            result = AssistantHarness(assistant=_Assistant()).ask("question")
+        self.assertEqual(result.answer, answer)
+        self.assertEqual(result.spoken_answer, "A movie answer.")
+
 
 if __name__ == "__main__":
     unittest.main()

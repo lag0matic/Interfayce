@@ -26,7 +26,9 @@ class HarnessResult:
 
 def tts_text(answer: str) -> str:
     """Remove display-only citation and Markdown marks before speech synthesis."""
-    text = re.sub(r"\[S[1-5]\]", "", answer)
+    # Codex citations contain internal source IDs that must never reach TTS.
+    text = re.sub(r"\ue200cite\ue202[^\ue200\ue201]*\ue201", "", answer)
+    text = re.sub(r"\[S[1-5]\]", "", text)
     text = re.sub(r"[*_`#>]", "", text)
     text = re.sub(r"\s+", " ", text).strip()
     text = re.sub(r"\s+([.,!?;:])", r"\1", text)

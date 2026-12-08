@@ -11,6 +11,7 @@ def runtime_for_test(monkeypatch):
     runtime = object.__new__(VoiceRuntime)
     runtime.command_lock = threading.Lock()
     runtime._assistant_lock = threading.Lock()
+    runtime._assistant_turn = threading.Lock()
     runtime._answer_capture_lock = threading.Lock()
     runtime._assistant_speech_cancel = threading.Event()
     runtime._assistant_status = 'READY'
@@ -26,7 +27,7 @@ def runtime_for_test(monkeypatch):
     monkeypatch.setattr(voice_service, 'speak_in_background', Mock())
     # Keep capture semantics but remove audio-device cues from these tests.
     monkeypatch.setattr(voice_service, 'capture_with_cues',
-                        lambda capture, *args, cue=None, **kwargs: capture(*args, **kwargs))
+                        lambda capture, *args, cue=None, end_async=False, **kwargs: capture(*args, **kwargs))
     return runtime
 
 
@@ -86,3 +87,48 @@ def test_cancel_before_capture_worker_starts_is_not_lost(monkeypatch):
     capture.assert_not_called()
     runtime.assistant_session.codex.ask.assert_not_called()
     assert not runtime.command_lock.locked()
+
+def test_ask_releases_mic_while_waiting_for_reply(monkeypatch):
+    runtime = runtime_for_test(monkeypatch)
+    def answer(*args, **kwargs):
+        assert runtime._assistant_turn.locked()
+        assert runtime.command_lock.acquire(blocking=False)
+        runtime.command_lock.release()
+        return "done"
+    runtime.assistant_session.codex.ask.side_effect = answer
+    monkeypatch.setattr(voice_service, "capture_microphone_until", lambda *a, **kw: "audio")
+    runtime.assistant_command(stop_event=threading.Event())
+    runtime.assistant_session.codex.ask.assert_called_once()
+    assert runtime._assistant_status != "ERROR"
+
+
+def test_followup_refuses_busy_mic_and_releases_it_before_decoding(monkeypatch):
+    runtime = runtime_for_test(monkeypatch)
+    runtime.assistant_session.codex.snapshot.return_value = {
+        "pending": {"token": "card", "canDictate": True},
+    }
+    with runtime.command_lock:
+        assert not runtime.start_assistant_answer("card")
+    assert not runtime._answer_capture_lock.locked()
+
+    decoding = threading.Event()
+    finish = threading.Event()
+    delivered = threading.Event()
+    monkeypatch.setattr(voice_service, "capture_microphone_with_cues", lambda: "audio")
+
+    def decode(audio):
+        decoding.set()
+        assert finish.wait(3)
+        return "answer"
+
+    runtime.transcriber.transcribe.side_effect = decode
+    runtime.assistant_session.codex.dictate_answer.side_effect = lambda *_: delivered.set()
+    assert runtime.start_assistant_answer("card")
+    try:
+        assert decoding.wait(2)
+        assert not runtime.command_lock.locked()
+        assert not runtime.start_assistant_answer("card")
+    finally:
+        finish.set()
+    assert delivered.wait(2)
+    runtime.assistant_session.codex.dictate_answer.assert_called_once_with("card", "answer")

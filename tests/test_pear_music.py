@@ -1,7 +1,7 @@
 import asyncio
 import json
 from dataclasses import replace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 
@@ -117,3 +117,42 @@ def test_artwork_rejects_nonimage_hosts():
     with patch("interfayce.pear_music.urlopen") as fetch:
         assert asyncio.run(media.current_art_bytes()) == b""
         fetch.assert_not_called()
+
+
+@pytest.mark.parametrize("command,value,start,target", [
+    ("volume_down", 5, 40, 35), ("volume_up", 5, 98, 100),
+    ("volume_down", None, 7, 0), ("volume_down", 5, 0, 0),
+    ("volume_set", 5, 40, 5),
+])
+def test_pear_volume_commands(command, value, start, target):
+    api, client = PearApi(), MagicMock()
+    api.song = MagicMock(return_value={})
+    api.request = MagicMock(return_value={"state": start, "isMuted": False})
+    client.chat_json.return_value = LlmResponse(json.dumps(
+        {"tool": "control", "command": command, "value": value}))
+    result = run_pear_request("change the volume", client=client, api=api)
+    expected = [] if command == "volume_set" else [call("volume")]
+    if command == "volume_set" or start != target:
+        expected.append(call("volume", "POST", {"volume": target}))
+    assert api.request.call_args_list == expected
+    assert result.succeeded and f"{target}%" in result.message
+
+
+def test_pear_volume_question_reads_without_changing_playback():
+    api, client = PearApi(), MagicMock()
+    api.song = MagicMock(return_value={"title": "A song"})
+    api.request = MagicMock(return_value={"state": 35, "isMuted": True})
+    client.chat_json.return_value = LlmResponse('{"tool":"volume_status"}')
+    result = run_pear_request("what is the current volume level?", api=api, client=client)
+    assert result.succeeded and "35% and muted" in result.message
+    api.request.assert_called_once_with("volume")
+
+
+def test_pear_bad_volume_read_never_overwrites_the_player():
+    api, client = PearApi(), MagicMock()
+    api.song = MagicMock(return_value={})
+    api.request = MagicMock(return_value={"state": None})
+    client.chat_json.return_value = LlmResponse('{"tool":"control","command":"volume_down","value":5}')
+    result = run_pear_request("I need you to lower the volume 5%", api=api, client=client)
+    assert not result.succeeded
+    api.request.assert_called_once_with("volume")

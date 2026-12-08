@@ -5,7 +5,6 @@
 #include "desktop_input_router.h"
 #include "desktop_click_filter.h"
 #include "desktop_surface_manager.h"
-#include "private_window_manager.h"
 
 #include <openvr.h>
 #include <d2d1_1.h>
@@ -29,8 +28,6 @@ struct DesktopSurfaceSummary {
     bool visible{};
     bool reusable{};
     bool locked{};
-    bool privateEligible{};
-    bool privateMode{};
 };
 
 struct DesktopSurfaceHit {
@@ -119,8 +116,6 @@ public:
     bool ToggleLocked(uint64_t id);
     bool ReturnToPicker(uint64_t id, const std::vector<DesktopSource>& sources);
     bool Close(uint64_t id);
-    bool TogglePrivate(uint64_t id, std::wstring& message);
-    void RecoverPrivate();
     bool BeginGrab(uint64_t id, DesktopGrabHand hand, const vr::HmdMatrix34_t& handTransform);
     bool UpdateGrab(DesktopGrabHand hand, const vr::HmdMatrix34_t& handTransform);
     void EndGrab(DesktopGrabHand hand);
@@ -160,7 +155,6 @@ private:
         bool frameHighlighted{};
         bool captureSuspended{};
         bool locked{};
-        bool privateMode{};
         DesktopInputRouter input;
     };
 
@@ -198,7 +192,7 @@ private:
     bool deckVisible_{true};
     DesktopClickFilter desktopPrimaryClick_;
     DesktopClickFilter desktopSecondaryClick_;
-    PrivateWindowManager privateWindows_;
+
     KeyboardDictation dictation_;
     std::wstring renderedVoiceLabel_;
 };

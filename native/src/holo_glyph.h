@@ -1,7 +1,7 @@
 #pragma once
-#include <Windows.h>
+#include <cstdint>
 namespace interfayce {
-enum class HoloGlyph : UINT32 {
+enum class HoloGlyph : std::uint32_t {
     Music, Comms, Desktop, Playspace, Rig, Settings,
     Previous, Play, Pause, Next, Broadcast, VoiceMic,
     NewSurface, Keyboard, SurfaceStack, Back, BringAll, ReturnPicker,

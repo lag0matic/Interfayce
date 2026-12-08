@@ -90,7 +90,7 @@ def server():
 
 
 def configure(monkeypatch, endpoint):
-    settings = replace(AppSettings(), ming_endpoint=endpoint, tts_volume=1.0)
+    settings = replace(AppSettings(), tts_provider="ming", ming_endpoint=endpoint, tts_volume=1.0)
     monkeypatch.setattr(ming_tts, 'load_settings', lambda: settings)
     monkeypatch.setattr(ming_tts, 'headers', lambda: {'Authorization': 'Bearer test', 'Content-Type': 'application/json'})
     monkeypatch.setattr(kokoro, 'configured_output_device_index', lambda _: None)
@@ -175,7 +175,7 @@ def test_endpoint_normalization_and_kokoro_tag_removal():
 
 
 def test_speech_requests_are_serialized_and_kokoro_remains_selectable(monkeypatch):
-    settings = AppSettings()
+    settings = AppSettings(tts_provider='ming')
     monkeypatch.setattr(kokoro, 'load_settings', lambda: settings)
     entered = threading.Event()
     release = threading.Event()
@@ -206,7 +206,9 @@ def test_speech_requests_are_serialized_and_kokoro_remains_selectable(monkeypatc
 def test_provider_round_trip_keeps_kokoro_configuration(tmp_path, monkeypatch):
     from interfayce.settings import load_settings, save_settings
     monkeypatch.setenv('INTERFAYCE_SETTINGS_PATH', str(tmp_path / 'settings.json'))
-    old = replace(AppSettings(), tts_endpoint='http://kokoro/v1/audio/speech',
+    assert load_settings().tts_provider == "kokoro"
+    assert load_settings().ming_endpoint == ""
+    old = replace(AppSettings(), tts_provider="ming", tts_endpoint='http://kokoro/v1/audio/speech',
                   tts_model='kokoro', tts_voice='af_heart', tts_output='Headset')
     save_settings(old)
     assert load_settings().tts_provider == 'ming'

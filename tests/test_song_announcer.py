@@ -67,3 +67,25 @@ class SongAnnouncementTests(unittest.TestCase):
         self.assertEqual(len(messages), 1)
         self.assertIn("Ghost", messages[0])
         self.assertIn("Cirice", messages[0])
+
+    def test_title_only_and_subsequent_track_survive_provider_error(self):
+        first, second, third = [MediaTrack("", title, "pear") for title in ("a", "b", "c")]
+        def end():
+            announcer.stop()
+            return third
+        samples = iter([first, OSError("temporary"), second, second, third, third])
+        def read():
+            track = next(samples, None)
+            if isinstance(track, Exception):
+                raise track
+            return track or end()
+        messages = []
+        def send(text):
+            messages.append(text)
+            if len(messages) == 2:
+                announcer.stop()
+        announcer = ResidentSongAnnouncer(read, send, lambda: None, poll_seconds=0,
+                                           clear_seconds=None, stability_seconds=0)
+        with self.assertLogs("interfayce.voice", level="ERROR"):
+            announcer._run()
+        self.assertEqual([msg.split()[-1] for msg in messages], ["b", "c"])
