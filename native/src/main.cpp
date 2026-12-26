@@ -1,6 +1,6 @@
 #include "drag_acceleration.h"
 #include "async_actions.h"
-#include "cetra_battery.h"
+#include "cleer_battery.h"
 #include "panel_layout.h"
 #include "performance_monitor.h"
 #include "local_service_client.h"
@@ -1606,9 +1606,10 @@ int main(int argc, char** argv) {
     std::future<std::optional<std::string>> batteryStatusPost;
     auto nextControllerBatteryPoll = std::chrono::steady_clock::now();
     std::array<bool, 2> controllerCharging{};
-    interfayce::CetraBatteries cetraBatteries{};
-    std::future<interfayce::CetraBatteries> cetraBatteryPoll;
-    auto nextCetraBatteryPoll = std::chrono::steady_clock::now();
+    interfayce::CleerBattery cleerBattery{};
+    interfayce::CleerBatteryMonitor cleerMonitor;
+    std::future<interfayce::CleerBattery> cleerBatteryPoll;
+    auto nextCleerBatteryPoll = std::chrono::steady_clock::now();
     std::array<int, 2> controllerBatteries{-1, -1};
     static constexpr std::array<const char*, 10> batteryNames{
         "Left hand", "Right hand", "Left elbow", "Right elbow", "Chest",
@@ -2905,17 +2906,17 @@ int main(int argc, char** argv) {
         }
 
         const auto batteryNow = std::chrono::steady_clock::now();
-        bool cetraChanged = false;
-        if (cetraBatteryPoll.valid()
-            && cetraBatteryPoll.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-            const auto updated = cetraBatteryPoll.get();
-            cetraChanged = updated != cetraBatteries;
-            cetraBatteries = updated;
-            renderer.SetCetraBatteries(updated);
-            nextCetraBatteryPoll = batteryNow + std::chrono::minutes(3);
+        bool cleerChanged = false;
+        if (cleerBatteryPoll.valid()
+            && cleerBatteryPoll.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            const auto updated = cleerBatteryPoll.get();
+            cleerChanged = updated != cleerBattery;
+            cleerBattery = updated;
+            renderer.SetCleerBattery(updated);
+            nextCleerBatteryPoll = batteryNow + std::chrono::minutes(3);
         }
-        if (!cetraBatteryPoll.valid() && batteryNow >= nextCetraBatteryPoll) {
-            cetraBatteryPoll = std::async(std::launch::async, interfayce::ReadCetraBatteries);
+        if (!cleerBatteryPoll.valid() && batteryNow >= nextCleerBatteryPoll) {
+            cleerBatteryPoll = std::async(std::launch::async, &interfayce::CleerBatteryMonitor::Poll, &cleerMonitor);
         }
         bool batteryStateChanged = false;
         bool batterySampleReady = false;
@@ -3014,7 +3015,7 @@ int main(int argc, char** argv) {
                 });
             }
         }
-        if ((batteryHeaderChanged || (cetraChanged && (selectedDeck == Deck::Music || selectedDeck == Deck::Rig))
+        if ((batteryHeaderChanged || (cleerChanged && (selectedDeck == Deck::Music || selectedDeck == Deck::Rig))
              || (batteryStateChanged && selectedDeck == Deck::Rig))) panelDirty = true;
         if (wristUiClick.bChanged && !wristUiClick.bState && restoreHoldActive) {
             const auto heldFor = std::chrono::steady_clock::now() - restoreHoldStarted;

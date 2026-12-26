@@ -27,9 +27,9 @@ int wmain(int argc, wchar_t** argv) {
     renderer.SetBatteryEstimate(L"4h 20m", 65);
     renderer.SetPerformance({L"32%", L"91%", L"12.0/16 GB", L"24.0/64 GB"});
     renderer.SetClockText(L"8:42 PM");
-    renderer.SetSlimeAvailable(!(argc == 4 && std::wstring(argv[3]) == L"cetra-offline"));
-    renderer.SetCetraBatteries({interfayce::CetraBattery{93, false}, {66, false}, {13, true}});
-    if (argc == 4 && std::wstring(argv[3]) == L"cetra-disconnected") renderer.SetCetraBatteries({});
+    renderer.SetSlimeAvailable(!(argc == 4 && std::wstring(argv[3]) == L"slime-offline"));
+    renderer.SetCleerBattery({-1, 3, 90, 100});
+    if (argc == 4 && std::wstring(argv[3]) == L"cleer-unavailable") renderer.SetCleerBattery({});
     renderer.SetMusicPlaying(true);
     if (argc == 4 && std::wstring(argv[3]) == L"youtube") {
         renderer.SetMusicBroadcastSource(2);
@@ -47,7 +47,7 @@ int wmain(int argc, wchar_t** argv) {
         wchar_t clock[64]{};
         GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, nullptr, nullptr, clock, 64);
         renderer.SetClockText(clock);
-        renderer.SetCetraBatteries(interfayce::ReadCetraBatteries());
+        renderer.SetCleerBattery(interfayce::CleerBatteryMonitor{}.Poll());
         renderer.SetServiceStatus(readText(L"services.txt"));
         const bool youtube=readText(L"provider.txt")==L"youtube";
         renderer.SetMusicProvider(youtube);
