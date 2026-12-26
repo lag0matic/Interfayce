@@ -219,14 +219,26 @@ bool OverlayRenderer::Render(int deck, const std::wstring& musicLine, const std:
                               ID2D1Brush* brush) {
         d2dContext_->DrawText(text.data(), static_cast<UINT32>(text.size()), format, rect, brush);
     };
-    const auto drawCetraValue = [&](size_t index, const D2D1_RECT_F rect) {
-        const auto& battery = cetraBatteries_[index];
-        auto* brush = battery.percent < 0 ? mutedTextBrush_.Get()
-            : battery.charging ? chargingBrush_.Get()
-            : battery.percent <= 10 ? criticalBrush_.Get()
-            : battery.percent <= 20 ? warningBrush_.Get() : accentBrush_.Get();
-        drawText(battery.percent < 0 ? L"--" : std::to_wstring(battery.percent) + L"%",
-            labelFormat_.Get(), rect, brush);
+    const auto drawCleerBattery = [&](float x, float y, bool stacked) {
+        if (!cleerBattery_.HasSides() && cleerBattery_.percent < 0) return;
+        drawText(L"ARC 5", labelFormat_.Get(), D2D1::RectF(x, y, x+78, y+26), mutedTextBrush_.Get());
+        const float valueX = stacked ? x : x + 80;
+        const float valueY = stacked ? y + 26 : y;
+        const auto value = [&](float left, std::wstring label, int percent) {
+            auto* brush = percent < 0 ? mutedTextBrush_.Get() : percent <= 10 ? criticalBrush_.Get()
+                : percent <= 20 ? warningBrush_.Get() : accentBrush_.Get();
+            label += percent < 0 ? L"--" : std::to_wstring(percent) + L"%";
+            drawText(label, labelFormat_.Get(), D2D1::RectF(left, valueY, left+86, valueY+26), brush);
+        };
+        if (cleerBattery_.HasSides()) {
+            value(valueX, L"L ", cleerBattery_.left);
+            value(valueX + 86, L"R ", cleerBattery_.right);
+        } else {
+            value(valueX, L"", cleerBattery_.percent);
+        }
+        const float ageX = stacked ? x : valueX + (cleerBattery_.HasSides() ? 172 : 86);
+        const float ageY = stacked ? valueY + 26 : y;
+        drawText(cleerBattery_.AgeLabel(), labelFormat_.Get(), D2D1::RectF(ageX, ageY, ageX+132, ageY+26), mutedTextBrush_.Get());
     };
     const auto drawCornerFrame = [&](const D2D1_RECT_F rect, ID2D1Brush* brush, float stroke = 2.0F) {
         constexpr float corner = 16.0F;
@@ -530,16 +542,7 @@ bool OverlayRenderer::Render(int deck, const std::wstring& musicLine, const std:
     if (deck == panel::Deck::Music && albumArt) d2dContext_->DrawBitmap(albumArt.Get(), D2D1::RectF(570.0F, 108.0F, 720.0F, 258.0F));
     d2dContext_->SetTransform(D2D1::Matrix3x2F::Translation(0, panel::ContentOffset));
     if (deck == panel::Deck::Music) {
-        if (cetraVisible_) {
-            drawText(L"CETRA", labelFormat_.Get(), D2D1::RectF(42, 88, 118, 113), mutedTextBrush_.Get());
-            const wchar_t* labels[]{L"L", L"R", L"CASE"};
-            const float positions[]{128, 238, 348};
-            for (size_t i=0; i<3; ++i) {
-                const float x=positions[i];
-                drawText(labels[i], labelFormat_.Get(), D2D1::RectF(x, 88, x+50, 113), mutedTextBrush_.Get());
-                drawCetraValue(i, D2D1::RectF(x+50, 88, x+112, 113));
-            }
-        }
+        drawCleerBattery(42, 88, false);
         // Orbital transport controls: no text boxes, only clear geometric controls.
         const std::array<D2D1_POINT_2F, 3> centers{
             D2D1::Point2F(140, 287), D2D1::Point2F(384, 287), D2D1::Point2F(628, 287)};
@@ -824,15 +827,7 @@ bool OverlayRenderer::Render(int deck, const std::wstring& musicLine, const std:
                 : desktop.inputBlockingAvailable ? L"BLOCK GAME INPUT: ON" : L"BLOCK GAME: UNAVAILABLE",
             labelFormat_.Get(), D2D1::RectF(434, 350, 720, 374), blockBrush);
     } else if (deck == panel::Deck::Rig) {
-        if (cetraVisible_) {
-            drawText(L"CETRA", labelFormat_.Get(), D2D1::RectF(54, 112, 220, 139), mutedTextBrush_.Get());
-            const wchar_t* labels[]{L"LEFT", L"RIGHT", L"CASE"};
-            for (size_t i=0; i<3; ++i) {
-                const float y=144.0F+29.0F*static_cast<float>(i);
-                drawText(labels[i], labelFormat_.Get(), D2D1::RectF(54, y, 140, y+26), mutedTextBrush_.Get());
-                drawCetraValue(i, D2D1::RectF(150, y, 224, y+26));
-            }
-        }
+        drawCleerBattery(54, 112, true);
         if (!slimeAvailable_) {
             d2dContext_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(284, 242), 9, 9),
                 structureDimBrush_.Get(), 2.0F);
@@ -1401,12 +1396,6 @@ void OverlayRenderer::SetRigHoldProgress(float resetProgress, float mountProgres
 
 void OverlayRenderer::SetClockText(const std::wstring& text) {
     clockText_ = text;
-}
-
-void OverlayRenderer::SetCetraBatteries(const CetraBatteries& batteries) {
-    cetraBatteries_ = batteries;
-    cetraVisible_ = cetraVisible_ || std::any_of(batteries.begin(), batteries.end(),
-        [](const auto& battery) { return battery.percent >= 0; });
 }
 
 void OverlayRenderer::SetControllerCharging(const std::array<bool, 2>& charging) {

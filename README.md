@@ -71,12 +71,12 @@ Basic transport and track status use the Windows media session and do not requir
 - Tracker battery levels, mount readiness, reset/mount controls, and a compact body scanner view.
 - Estimated remaining tracker runtime after enough battery history has been observed.
 - Deduplicated spoken low- and critical-battery warnings.
-- Cetra Open Wireless left/right/case percentages on MUSIC and RIG, read directly
-  from the USB receiver at startup and every three minutes. Green means charging;
-  yellow/red mean low/critical. Missing readings show `--`. Gear Link need not
-  stay open. The readout appears after the receiver supplies a valid reading.
-  Case information is whatever the receiver reports, which may be its last known
-  case state; Bluetooth-only connections and other Cetra models are not supported.
+- MUSIC and RIG show left and right Cleer ARC 5 battery levels. Pair the buds
+  with Windows and keep using the USB gaming dongle for audio. Interfayce reads
+  the two Bluetooth LE battery levels every three minutes and releases the connection.
+  After an unsuccessful direct check it waits fifteen minutes before trying the radio
+  again. The panels can show a previous reading with its age or a more recent
+  Windows headset percentage. Reports a day old are hidden.
 - Session-only playspace movement with a configurable travel limit.
 - Restores the startup playspace baseline rather than rewriting SteamVR's room calibration.
 
